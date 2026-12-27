@@ -1,6 +1,6 @@
-# Desktop AI Pet v3.5.0
+# Desktop AI Pet v3.5.1
 
-Download **DesktopPetAI-v3.5.0-Setup-x64.exe** for Windows 10 22H2 or Windows 11 x64. Quit any previous pet from the tray, run Setup, and enter your own Gemini API key. Python is included. Toggle voice with **Ctrl+Shift+V** and right-click the pet to open chat.
+Download **DesktopPetAI-v3.5.1-Setup-x64.exe** for Windows 10 22H2 or Windows 11 x64. Quit any previous pet from the tray, run Setup, and enter your own Gemini API key. Python is included. Toggle voice with **Ctrl+Shift+V** and right-click the pet to open chat.
 
 ## Voice and chat
 
