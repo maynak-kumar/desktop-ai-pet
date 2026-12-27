@@ -1,6 +1,6 @@
-# Desktop AI Pet v3.5.1 · Windows x64
+# Desktop AI Pet v3.5.2 · Windows x64
 
-**Windows Setup** ke liye GitHub Releases se `DesktopPetAI-v3.5.1-Setup-x64.exe` download karein. Purana pet Quit karein, phir Setup chalayein. Python included hai. Apni Gemini API key enter karein. Voice ke liye **Ctrl+Shift+V** aur chat ke liye pet par right-click karein. [Release notes](RELEASE-NOTES-v3.5.1.md) aur [GitHub release guide](RELEASE.md) dekhein.
+**Windows Setup** ke liye GitHub Releases se `DesktopPetAI-v3.5.2-Setup-x64.exe` download karein. Purana pet Quit karein, phir Setup chalayein. Python included hai. Apni Gemini API key enter karein. Voice ke liye **Ctrl+Shift+V** aur chat ke liye pet par right-click karein. [Release notes](RELEASE-NOTES-v3.5.2.md) aur [GitHub release guide](RELEASE.md) dekhein.
 
 ## Python source ZIP
 
