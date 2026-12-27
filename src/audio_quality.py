@@ -3,7 +3,7 @@ import logging
 import threading
 import numpy as np
 from scipy import signal
-from src.voice_dsp import SpeechDetector, WebRtc, RenderReference
+from src.voice_dsp import SpeechDetector, SoftSpeech, WebRtc, RenderReference
 
 log = logging.getLogger(__name__)
 MODES = ("Auto", "Quiet Room", "Noisy Room", "Headphones", "Low CPU")
@@ -85,6 +85,9 @@ class Cleaner:
         self.raw_level=0.
         self.hang=0
         self.onset=0
+        self.whisper=False
+        # Noisy Room asks for more certainty. Low CPU has its own energy check.
+        self.soft=SoftSpeech() if self.mode not in ("Noisy Room","Low CPU") else None
         if self.mode != "Low CPU":
             try:
                 self.detector = SpeechDetector()
@@ -137,6 +140,10 @@ class Cleaner:
         self.onset = min(3200,self.onset+len(x)) if speech else 0
         if self.hang==0 and (self.detector is None or self.mode=="Noisy Room"):
             speech = self.onset>=1280
+        self.whisper = self.soft is not None and self.soft(x,level,self.sensitivity) and not speech
+        if self.soft is not None and self.prob >= .60:
+            self.soft.voiced()
+        speech = speech or self.whisper
         if speech:
             self.hang=2240
         else:

@@ -138,7 +138,7 @@ def test_low_data_real_stream_route(monkeypatch,pet,parts,lang,expected,reply):
         else:
             assert kw["contents"][0].parts[0].text==expected
             assert all(p.inline_data is None for p in kw["contents"][0].parts)
-            assert st.turn_rule(lang) in kw["config"].system_instruction
+            assert st.turn_rule(lang, auto=True) in kw["config"].system_instruction
             yield NS(candidates=[NS(content=types.Content(parts=[types.Part(text=reply)]))])
     client.models.generate_content_stream.side_effect=stream
     answer=r.worker._ask_gemini_flash_audio(vf.pcm16_to_wav_bytes(bytes(32000)),None,"")

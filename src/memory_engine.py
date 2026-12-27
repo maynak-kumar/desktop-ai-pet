@@ -132,6 +132,7 @@ class MemoryEngine:
         self.language = language_tracker or LanguageTracker(db)
         self._extract_every_n_turns = max(1, int(extract_every_n_turns))
         self._user_turns_since_extract = 0
+        self._signal = False  # a turn said something worth remembering
         self._extract_lock = threading.Lock()
         self._extracting = False
 
@@ -179,6 +180,7 @@ class MemoryEngine:
                     pass
 
             self._user_turns_since_extract += 1
+            self._signal = self._signal or bool(_HIGH_SIGNAL_RE.search(clean))
             should_extract = (
                 trigger_extract
                 and bool(self._settings.effective_api_key())
@@ -189,9 +191,18 @@ class MemoryEngine:
             )
             if should_extract:
                 self._user_turns_since_extract = 0
+                self._signal = False
                 self.schedule_background_extraction()
 
         return turn_lang
+
+    def extract_when_due(self) -> None:
+        """Extract every few user turns. Each run is a Gemini request that competes with replies."""
+        if (self.is_memory_active() and self._settings.effective_api_key()
+                and (self._user_turns_since_extract >= self._extract_every_n_turns or self._signal)):
+            self._user_turns_since_extract = 0
+            self._signal = False
+            self.schedule_background_extraction()
 
     def schedule_background_extraction(self) -> None:
         """Spawn a non-blocking daemon thread to extract durable facts via Gemini Flash."""

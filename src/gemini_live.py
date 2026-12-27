@@ -196,12 +196,11 @@ class GeminiTextClient:
                 system_instruction=settings.build_system_instruction(
                     extra_context=extra_ctx,
                     detected_language=detected_lang,
-                ) + speech_text.turn_rule(language),
+                ) + speech_text.turn_rule(language, auto=settings.language == "Auto"),
                 temperature=0.6,
             )
             if self._tools is not None:
                 config_kwargs["tools"] = self._tools.build_flash_tools()
-            config = types.GenerateContentConfig(**config_kwargs)
 
             collected = []
             try:
@@ -210,6 +209,8 @@ class GeminiTextClient:
                         if stop.is_set():
                             raise RuntimeError("Cancelled")
                         turn_contents = list(contents)
+                        config = types.GenerateContentConfig(
+                            **config_kwargs, thinking_config=compat.fast_thinking(model))
                         for _round in range(4):
                             pending_calls = []
                             for chunk in client.models.generate_content_stream(
@@ -247,8 +248,7 @@ class GeminiTextClient:
                         self._history.append(_ChatTurn("model", full_reply, now))
                 if self._memory is not None and not stop.is_set() and full_reply:
                     self._memory.record_turn("model", full_reply, source="text", trigger_extract=False)
-                    if self._memory.is_memory_active() and settings.effective_api_key():
-                        self._memory.schedule_background_extraction()
+                    self._memory.extract_when_due()
                 on_done(full_reply)
             except Exception as exc:
                 on_error("Image request cancelled." if stop.is_set() else compat.explain(exc))
@@ -351,8 +351,8 @@ class GeminiLiveManager(QObject):
             self._memory.record_turn("user", user_text, source="live", trigger_extract=False)
         if model_text:
             self._memory.record_turn("model", model_text, source="live", trigger_extract=False)
-        if user_text and self._memory.is_memory_active() and self._settings.effective_api_key():
-            self._memory.schedule_background_extraction()
+        if user_text:
+            self._memory.extract_when_due()
 
     async def _handle_tool_call(self, session, tool_call) -> None:
         """Execute Gemini Live function calls locally and send FunctionResponses back."""
@@ -370,7 +370,9 @@ class GeminiLiveManager(QObject):
             name = getattr(fc, "name", "")
             call_id = getattr(fc, "id", None)
             args = dict(getattr(fc, "args", None) or {})
-            result = self._tools.execute(name, args)
+            # Windows controls and YouTube search take seconds. Off the event loop
+            # the mic keeps streaming and an interruption still works.
+            result = await asyncio.to_thread(self._tools.execute, name, args)
             if name == "set_reminder" and result.get("ok"):
                 self.status_message.emit(f"Reminder set: {result.get('title', '')}")
             if types is not None:
@@ -577,6 +579,9 @@ class GeminiLiveManager(QObject):
                             self._resumption_handle = None
                             self.status_message.emit("Using automatic VAD. Please repeat the question.")
                             continue
+                        if compat.rejects_thinking(exc, model_name):
+                            self._resumption_handle = None
+                            continue
                         if had_handle and ("1008" in str(exc) or "already connected" in str(exc).lower()):
                             self._resumption_handle = None
                             if not retried:
@@ -664,6 +669,7 @@ class GeminiLiveManager(QObject):
             handle,
             system_instruction=sys_inst,
             tools=live_tools,
+            model=model_name,
         )
 
         self._out_media_queue = asyncio.Queue()
