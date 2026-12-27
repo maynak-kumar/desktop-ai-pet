@@ -56,6 +56,41 @@ def decode_mp3(chunks):
             return
 
 
+def synthesize(text, voice, stopped, timeout=25):
+    """Fetch speech in the background. Yields MP3 pieces as they arrive."""
+    pieces = queue.Queue()
+
+    async def fetch():
+        import edge_tts
+        async for event in edge_tts.Communicate(text, voice=voice).stream():
+            if stopped():
+                return
+            if event["type"] == "audio":
+                pieces.put(event["data"])
+
+    def work():
+        try:
+            asyncio.run(asyncio.wait_for(fetch(), timeout))
+            pieces.put(None)
+        except Exception as exc:
+            pieces.put(exc)
+
+    threading.Thread(target=work, daemon=True, name="HybridSynth").start()
+
+    def read():
+        while not stopped():
+            try:
+                piece = pieces.get(timeout=.1)
+            except queue.Empty:
+                continue
+            if piece is None:
+                return
+            if isinstance(piece, Exception):
+                raise piece
+            yield piece
+    return read()
+
+
 class Reply:
     def __init__(self, owner, echo):
         self.owner = owner
@@ -70,6 +105,7 @@ class Reply:
         self.worker.shared_echo = echo
         self.done = threading.Event()
         self.lines = queue.Queue()
+        self.ready = queue.Queue(maxsize=1)
         self.pending = ""
         self.output = None
         self.played = False
@@ -94,7 +130,7 @@ class Reply:
             raise InterruptedError()
         self.pending += delta
         while True:
-            boundary = re.search(r'[!?।\n]|\.(?=\s|$)', self.pending)
+            boundary = re.search(r'[!?।؟۔。！？\n]|\.(?=\s|$)', self.pending)
             pos = boundary.end() if boundary else 0
             if not pos and len(self.pending) >= 110:
                 pos = self.pending.rfind(" ", 0, 110)
@@ -103,22 +139,49 @@ class Reply:
             self.lines.put(self.pending[:pos])
             self.pending = self.pending[pos:]
 
+    def voice_for(self, text):
+        from src.language_engine import detect_language
+        return vf._pick_edge_voice(self.worker._settings.language,
+                                   self.worker.reply_lang or detect_language(text, default="hinglish"), text)
+
+    def prepare(self):
+        """Start the next sentence's speech while the current one still plays."""
+        def hand_over(item):
+            while not self.stopped():
+                try:
+                    return self.ready.put(item, timeout=.1)
+                except queue.Full:
+                    pass
+        while not self.stopped():
+            line = self.lines.get()
+            if line is None or self.stopped():
+                break
+            line = vf.strip_markdown_for_speech(line)
+            if line:
+                # Very slow uploads try the Windows voice first, so fetch nothing yet.
+                audio = (None if self.worker.upload_rate() <= 160 else
+                         synthesize(line, self.voice_for(line), self.stopped))
+                hand_over((line, audio))
+        hand_over(None)
+
     def speak(self):
+        threading.Thread(target=self.prepare, daemon=True, name="HybridPrepare").start()
         try:
             while not self.stopped():
-                line = self.lines.get()
-                if line is None or self.stopped():
-                    break
-                line = vf.strip_markdown_for_speech(line)
-                if not line:
+                try:
+                    item = self.ready.get(timeout=.1)
+                except queue.Empty:
                     continue
+                if item is None or self.stopped():
+                    break
+                line, audio = item
                 self.owner._speaking = True
                 self.owner.state_changed.emit("speaking")
                 self.played = False
                 if self.worker.upload_rate() <= 160 and self.worker._try_windows_sapi5(line):
                     continue
                 try:
-                    asyncio.run(asyncio.wait_for(self.edge(line), timeout=25))
+                    self.edge(line, audio)
                 except Exception:
                     if not self.stopped() and not self.played:
                         if not self.worker._try_windows_sapi5(line):
@@ -128,13 +191,9 @@ class Reply:
         finally:
             self.done.set()
 
-    async def edge(self, text):
-        import edge_tts
+    def edge(self, text, audio=None):
         import sounddevice as sd
         from src.audio_quality import Speaker, Tempo
-        from src.language_engine import detect_language
-        voice = vf._pick_edge_voice(self.worker._settings.language,
-                                    self.worker.reply_lang or detect_language(text, default="hinglish"))
         renderer = Speaker(self.worker._settings)
         tempo = Tempo(self.worker._settings)
         with ExitStack() as stack:
@@ -156,11 +215,10 @@ class Reply:
             decoder = decode_mp3(write)
             next(decoder)
             try:
-                async for event in edge_tts.Communicate(text, voice=voice).stream():
-                    if self.stopped():
-                        return
-                    if event["type"] == "audio":
-                        decoder.send(event["data"])
+                for piece in audio or synthesize(text, self.voice_for(text), self.stopped):
+                    decoder.send(piece)
+                if self.stopped():
+                    return
                 try:
                     decoder.send(None)
                 except StopIteration:
@@ -216,7 +274,7 @@ def run(owner, bundle, hint, explain):
     headphones = settings.audio_mode == "Headphones"
     gate = Interruption(headphones)
     frames = queue.Queue(15)
-    lead = deque(maxlen=15)
+    lead = deque(maxlen=vf.PRE_ROLL_BLOCKS)
     recording = []
     preview = Preview(owner)
     quiet = 0

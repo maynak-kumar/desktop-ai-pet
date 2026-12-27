@@ -1,7 +1,7 @@
 """Transcript formatting and voice-turn recognition. No tool access in ASR."""
 import re
 from src import compat
-from src.language_engine import (detect_language, detect_explicit_language_request,
+from src.language_engine import (LANG_ENGLISH, LANG_OTHER, detect_language, detect_explicit_language_request,
                                 map_settings_language, prompt_instruction)
 from src.roman_hindi import romanize
 
@@ -36,7 +36,13 @@ def reply_language(text, preference="Auto", default="hinglish"):
             or detect_language(text, default))
 
 
-def turn_rule(language):
+def turn_rule(language, auto=False):
+    if language == LANG_OTHER:
+        return " " + prompt_instruction(language, auto_mirror=False)
+    if language == LANG_ENGLISH and auto:
+        # Latin letters alone do not prove English. It may be Spanish or French.
+        return (" For this turn reply in the language of the latest user message. If it is "
+                "English: " + prompt_instruction(language, auto_mirror=False))
     return (" For this turn use the latest user's requested language, or match the "
             "following detected language. " + prompt_instruction(language, auto_mirror=False))
 
@@ -47,7 +53,8 @@ _TRANSCRIBE = (
     "speaker's exact words with light punctuation, no labels or commentary. "
     "Detect the language of this clip independently. Write Hindi in Devanagari, "
     "English in English and mixed Hindi-English (Hinglish) entirely in Latin "
-    "letters using normal Roman Hindi spelling. Keep names, numbers, repeated "
+    "letters using normal Roman Hindi spelling. Write any other language in its "
+    "own usual script. The speaker may be whispering. Keep names, numbers, repeated "
     "words and English technical terms. If no intelligible speech return only [unclear]."
 )
 
@@ -66,7 +73,8 @@ def transcribe(client, settings, audio, mime, update, stopped):
                 types.Part.from_bytes(data=audio, mime_type=mime),
                 types.Part.from_text(text="Transcribe this clip verbatim.")])],
             config=types.GenerateContentConfig(system_instruction=_TRANSCRIBE,
-                                               temperature=0, max_output_tokens=1024))
+                                               temperature=0, max_output_tokens=1024,
+                                               thinking_config=compat.fast_thinking(model)))
         try:
             for event in stream:
                 if stopped():

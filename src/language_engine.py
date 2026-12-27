@@ -12,7 +12,42 @@ from src.roman_hindi import WORDS as ROMAN_HINDI_WORDS
 LANG_HINDI = "hindi"
 LANG_HINGLISH = "hinglish"
 LANG_ENGLISH = "english"
+LANG_OTHER = "other"  # any language outside the three with their own style rules
 SUPPORTED_LANGUAGES = (LANG_HINDI, LANG_HINGLISH, LANG_ENGLISH)
+
+# Letters outside Devanagari and Latin name the language, or nearly so.
+# (range, Windows culture, Edge voice). No Edge voice exists for Punjabi.
+_SCRIPTS = (
+    ("\u0980-\u09ff", "bn", "bn-IN-TanishaaNeural"),
+    ("\u0a00-\u0a7f", "pa", None),
+    ("\u0a80-\u0aff", "gu", "gu-IN-DhwaniNeural"),
+    ("\u0b80-\u0bff", "ta", "ta-IN-PallaviNeural"),
+    ("\u0c00-\u0c7f", "te", "te-IN-ShrutiNeural"),
+    ("\u0c80-\u0cff", "kn", "kn-IN-SapnaNeural"),
+    ("\u0d00-\u0d7f", "ml", "ml-IN-SobhanaNeural"),
+    ("\u0600-\u06ff", "ur", "ur-IN-GulNeural"),
+    ("\u3040-\u30ff", "ja", "ja-JP-NanamiNeural"),
+    ("\uac00-\ud7af", "ko", "ko-KR-SunHiNeural"),
+    ("\u4e00-\u9fff", "zh", "zh-CN-XiaoxiaoNeural"),
+    ("\u0400-\u04ff", "ru", "ru-RU-SvetlanaNeural"),
+)
+_SCRIPT_RE = tuple((re.compile(f"[{span}]"), culture, voice) for span, culture, voice in _SCRIPTS)
+_MULTILINGUAL_VOICE = "en-US-AvaMultilingualNeural"
+
+
+def _other_script(text: str):
+    """Return (letters, culture, voice) for the main script beyond Devanagari and Latin."""
+    counts = [(len(pattern.findall(text)), culture, voice) for pattern, culture, voice in _SCRIPT_RE]
+    best = max(counts, key=lambda item: item[0])
+    # Japanese mixes kana with Chinese characters. Any kana settles it.
+    kana = next(item for item in counts if item[1] == "ja")
+    return (best[0] + kana[0], *kana[1:]) if best[1] == "zh" and kana[0] else best
+
+
+# One Hindi-looking word is not Hinglish when the sentence has English grammar
+# ("a mere child", "call Kal"). These words are rare in Hinglish.
+_ENGLISH_GRAMMAR = frozenset("a an the is are was were am i you he she it they we my your his her "
+                             "this that and of for with can will would do does did have has".split())
 
 # High-signal Roman Hindi / Hinglish words (deliberately excluding ambiguous English words like 'me', 'he', 'do', 'to', 'in', 'no')
 _STRONG_HINGLISH_WORDS = {
@@ -82,7 +117,12 @@ def detect_language(text: str, default: str = LANG_HINGLISH) -> str:
     devanagari_chars = len(re.findall(r"[\u0900-\u097F]", text))
     latin_chars = len(re.findall(r"[A-Za-z]", text))
     total_alpha = devanagari_chars + latin_chars
+    if _other_script(text)[0] > total_alpha:
+        return LANG_OTHER
     if total_alpha == 0:
+        # An unlisted script is still a language. Digits and symbols are not.
+        if any(ch.isalpha() for ch in text):
+            return LANG_OTHER
         return default if default in SUPPORTED_LANGUAGES else LANG_HINGLISH
 
     if mixed_script(text):
@@ -108,6 +148,8 @@ def detect_language(text: str, default: str = LANG_HINGLISH) -> str:
     if re.search(r"\b(?:kar|kr|bata|band|khola|bhej) (?:do|de|dena|dijiye)\b", " ".join(tokens)):
         return LANG_HINGLISH
     hinglish_hits = sum(1 for tok in tokens if tok in HINGLISH_VOCAB)
+    if hinglish_hits == 1 and _ENGLISH_GRAMMAR.intersection(tokens):
+        return LANG_ENGLISH
     # Single strong Hinglish word in short utterances (<= 5 words), or >= 2 hits / >= 18% ratio
     if hinglish_hits >= 2 or (hinglish_hits == 1 and len(tokens) <= 5) or (hinglish_hits / len(tokens)) >= 0.18:
         return LANG_HINGLISH
@@ -147,11 +189,22 @@ def map_settings_language(settings_language: str) -> Optional[str]:
     return None
 
 
-def edge_tts_voice(lang_code: str) -> str:
+def edge_tts_voice(lang_code: str, text: str = "") -> str:
     """Return the best Edge Neural TTS voice for the canonical language code."""
+    if (lang_code or "").lower() == LANG_OTHER:
+        letters, _culture, voice = _other_script(text)
+        return (voice if letters else None) or _MULTILINGUAL_VOICE
     if (lang_code or "").lower() in (LANG_HINDI, LANG_HINGLISH):
         return "hi-IN-SwaraNeural"
     return "en-IN-NeerjaNeural"
+
+
+def speech_culture(lang_code: str, text: str = "") -> str:
+    """Two-letter Windows voice culture, or "" when it cannot be told from the text."""
+    if lang_code == LANG_OTHER:
+        letters, culture, _voice = _other_script(text)
+        return culture if letters else ""
+    return "en" if lang_code == LANG_ENGLISH else "hi"
 
 
 def prompt_instruction(lang_code: str, auto_mirror: bool = True) -> str:
@@ -165,6 +218,10 @@ def prompt_instruction(lang_code: str, auto_mirror: bool = True) -> str:
         LANG_HINGLISH: (
             "Reply naturally in friendly Hinglish (casual Hindi + English mix in Roman script)."
         ),
+        LANG_OTHER: (
+            "Reply in the same language and script as the user's latest message. "
+            "Do not switch to Hindi, Hinglish or English."
+        ),
     }.get(lang_code, "Reply naturally in Hinglish, Hindi, or English matching the user.")
 
     if auto_mirror:
@@ -174,6 +231,7 @@ def prompt_instruction(lang_code: str, auto_mirror: bool = True) -> str:
             "If the user speaks or writes in English -> reply 100% in natural English (do NOT mix Hindi words). "
             "If the user speaks or writes in Hindi -> reply in natural Hindi using Devanagari script. "
             "If the user mixes Hindi and English (Hinglish) -> reply in friendly Hinglish using Roman script. "
+            "If the user speaks or writes in any other language -> reply in that same language and its usual script. "
             "Decide again for each turn. Ignore the language of older messages whenever the user switches language. "
             "Treat names and brands as language-neutral. Follow an explicit request to change reply language. "
             "Listen to the actual user, not the language of system notes or attached screens. "
@@ -219,6 +277,8 @@ class LanguageTracker:
 
         detected = detect_language(user_text, default=self._preferred)
         self._last_turn_lang = detected
+        if detected == LANG_OTHER:
+            return detected  # follow this turn, keep the saved preference
         self._window.append(detected)
 
         # Update persistent preference when a language holds majority in recent turns
@@ -238,6 +298,6 @@ class LanguageTracker:
         forced = map_settings_language(settings_language)
         if forced is not None:
             return forced
-        if use_last_turn and self._last_turn_lang in SUPPORTED_LANGUAGES:
+        if use_last_turn and self._last_turn_lang is not None:
             return self._last_turn_lang
         return self._preferred

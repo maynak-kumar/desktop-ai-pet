@@ -44,6 +44,7 @@ logger = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16000
 BLOCK_FRAMES = 320  # 20 ms
+PRE_ROLL_BLOCKS = 35  # 700 ms. A whisper takes longer to confirm than a voice.
 MAX_RECORD_SECONDS = 14.0
 WAIT_SPEECH_TIMEOUT = 8.0
 
@@ -142,12 +143,12 @@ def strip_markdown_for_speech(text: str) -> str:
     return cleaned
 
 
-def _pick_edge_voice(language: str, detected_language: Optional[str] = None) -> str:
+def _pick_edge_voice(language: str, detected_language: Optional[str] = None, text: str = "") -> str:
     from src.language_engine import edge_tts_voice, map_settings_language
 
     forced = map_settings_language(language)
     active = forced or detected_language or "hinglish"
-    return edge_tts_voice(active)
+    return edge_tts_voice(active, text)
 
 
 class FallbackVoiceManager(QObject):
@@ -307,7 +308,7 @@ class FallbackVoiceManager(QObject):
             self.state_changed.emit("listening")
             self.status_message.emit("Listening • " + cleaner.description)
             opened = last_speech = time.monotonic()
-            pre = deque(maxlen=SAMPLE_RATE // (2 * BLOCK_FRAMES))
+            pre = deque(maxlen=PRE_ROLL_BLOCKS)
             pause = max(.4, min(1.5, self._settings.voice_pause_ms / 1000))
             while not self._stop_event.is_set():
                 if captured is None:
@@ -414,8 +415,10 @@ class FallbackVoiceManager(QObject):
                     system_instruction=settings.build_system_instruction(
                         extra_context=extra_ctx,
                         detected_language=detected_lang,
-                    ) + (speech_text.turn_rule(self.reply_lang) if self.reply_lang else ""),
+                    ) + (speech_text.turn_rule(
+                        self.reply_lang, auto=settings.language == "Auto") if self.reply_lang else ""),
                     temperature=0.6,
+                    thinking_config=compat.fast_thinking(model),
                 )
                 if self._tools is not None:
                     cfg_kwargs["tools"] = self._tools.build_flash_tools()
@@ -478,7 +481,7 @@ class FallbackVoiceManager(QObject):
             text,
             default=self._memory.effective_language() if self._memory is not None else "hinglish",
         )
-        voice = _pick_edge_voice(self._settings.language, detected_language=reply_lang)
+        voice = _pick_edge_voice(self._settings.language, detected_language=reply_lang, text=text)
         tmp_mp3: Optional[str] = None
         try:
             from src.config import get_settings_path
@@ -575,7 +578,10 @@ class FallbackVoiceManager(QObject):
         # Only a fixed culture code enters the script. Speech stays on stdin.
         from src.language_engine import detect_language, map_settings_language
         chosen = map_settings_language(self._settings.language) or self.reply_lang or detect_language(text)
-        culture = "en" if chosen == "english" else "hi"
+        from src.language_engine import speech_culture
+        culture = speech_culture(chosen, text)
+        if not culture:
+            return False
         script=(
             "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Speech; "
             "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer; "

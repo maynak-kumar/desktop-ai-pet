@@ -149,6 +149,33 @@ def candidates(settings, kind):
     return ordered(settings, kind, catalog)
 
 
+_no_thinking_control = set()
+
+
+def fast_thinking(model):
+    """Settings that stop a Flash model from reasoning silently before it answers.
+
+    Gemini 2.5 Flash thinks by default, which delays the first word. Models
+    without a known switch keep their own default.
+    """
+    name = model.removeprefix("models/")
+    if name in _no_thinking_control or "flash" not in name:
+        return None
+    if name.startswith("gemini-2.5-"):
+        return {"thinking_budget": 0}
+    if name.startswith("gemini-3") and "live" not in name:
+        return {"thinking_level": "MINIMAL"}
+    return None
+
+
+def rejects_thinking(exc, model):
+    """Remember a model that refuses the switch, so the caller can retry without it."""
+    if fast_thinking(model) is None or "thinking" not in str(exc).lower():
+        return False
+    _no_thinking_control.add(model.removeprefix("models/"))
+    return True
+
+
 def run_text(settings, request, started=lambda: False, stopped=lambda: False):
     """Never replay a partial stream. Allow one transient retry per operation."""
     last = RuntimeError("Model not found")
@@ -164,6 +191,8 @@ def run_text(settings, request, started=lambda: False, stopped=lambda: False):
                 last = exc
                 if started() or stopped():
                     raise
+                if rejects_thinking(exc, model):
+                    continue
                 if not retried and retryable(exc):
                     retried = True
                     time.sleep(0.75)
@@ -174,7 +203,7 @@ def run_text(settings, request, started=lambda: False, stopped=lambda: False):
     raise last
 
 
-def live_config(settings, handle=None, system_instruction=None, tools=None):
+def live_config(settings, handle=None, system_instruction=None, tools=None, model=""):
     config = {
         "response_modalities": ["AUDIO"],
         "system_instruction": system_instruction if system_instruction is not None else settings.build_system_instruction(),
@@ -193,6 +222,9 @@ def live_config(settings, handle=None, system_instruction=None, tools=None):
     }
     if tools:
         config["tools"] = tools
+    thinking = fast_thinking(model)
+    if thinking:
+        config["thinking_config"] = thinking
     return config
 
 
@@ -208,7 +240,7 @@ def samples():
 
 async def probe_live(client, settings, model, image):
     from google.genai import types
-    async with client.aio.live.connect(model=model, config=live_config(settings)) as session:
+    async with client.aio.live.connect(model=model, config=live_config(settings, model=model)) as session:
         await session.send_realtime_input(video=types.Blob(data=image, mime_type="image/jpeg"))
         await session.send_realtime_input(audio=types.Blob(data=bytes(3200), mime_type="audio/pcm;rate=16000"))
         await session.send_realtime_input(text="Hinglish mein sirf 'Namaste' bolo.")

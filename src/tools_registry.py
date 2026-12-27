@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from src.brain_db import BrainDB, VALID_RECURRENCES
 from src.clock_service import ClockService
-from src.language_engine import LANG_HINGLISH, SUPPORTED_LANGUAGES
+from src.language_engine import LANG_ENGLISH, LANG_HINGLISH, SUPPORTED_LANGUAGES
 
 logger = logging.getLogger(__name__)
 
@@ -249,7 +249,9 @@ class ToolExecutor:
         if low in SUPPORTED_LANGUAGES:
             return low
         if self.memory_engine is not None:
-            return self.memory_engine.effective_language()
+            lang = self.memory_engine.effective_language()
+            # Reminder and clock phrases exist in three languages only.
+            return lang if lang in SUPPORTED_LANGUAGES else LANG_ENGLISH
         saved = self.db.get_profile_fact("preferred_language")
         if saved in SUPPORTED_LANGUAGES:
             return saved

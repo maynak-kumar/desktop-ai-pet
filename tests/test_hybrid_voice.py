@@ -140,12 +140,15 @@ def test_edge_stream_plays_before_last_chunk(monkeypatch):
         def __init__(self,*a,**kw): pass
         async def stream(self):
             yield dict(type="audio",data=data[:len(data)//2])
+            for _ in range(200):  # synthesis runs beside playback
+                if writes: break
+                await asyncio.sleep(.01)
             assert writes
             yield dict(type="audio",data=data[len(data)//2:])
     monkeypatch.setattr(vf,"Stream",Output)
     monkeypatch.setattr(edge_tts,"Communicate",Edge)
     r=hv.Reply(vf.FallbackVoiceManager(AppSettings()),hv.RenderReference())
-    asyncio.run(r.edge("Hello there."))
+    r.edge("Hello there.")
     assert r.played and len(writes)>60 and r.echo.frames
 
 
