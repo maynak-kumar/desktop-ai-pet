@@ -28,7 +28,6 @@ from PySide6.QtWidgets import (
 )
 from src import __version__, __app_name__
 from src.brain_db import BrainDB
-from src.auto_voice import AutoVoice
 from src.config import load_settings, save_settings, get_resource_path, LANGUAGE_OPTIONS, set_windows_autostart
 from src.pet_window import PetWindow
 from src.chat_popup import ChatPopup
@@ -41,12 +40,10 @@ from src.reminder_engine import ReminderEngine
 from src.tools_registry import ToolExecutor
 from src.ui_theme import APP_DIALOG_QSS, bring_window_to_front
 from src.underline_monitor import DirectDrawOverlay, DirectUnderlineMonitor, UNDERLINE_TRIGGER_OPTIONS
-from src.voice_fallback import FallbackVoiceManager
 from src import skins, companion
 
 
 class SettingsDialog(QDialog):
-    mic_test = Signal(bool)
 
     def __init__(self, settings, brain_db=None, tool_executor=None):
         super().__init__()
@@ -136,18 +133,6 @@ class SettingsDialog(QDialog):
         self.barge = QCheckBox('Allow voice interrupt / barge-in (best with headphones)')
         self.barge.setChecked(settings.barge_in_enabled)
         layout.addRow(self.barge)
-        self.fallback = QCheckBox('Low data voice • local duplex and compressed speech')
-        self.fallback.setToolTip('For slow connections. Sends a compressed clip after you finish speaking. Interrupt works locally with full duplex enabled. Edge TTS may receive reply text.')
-        self.fallback.setChecked(settings.prefer_fallback_voice)
-        self.auto_data = QCheckBox('Auto voice • switch between Live and Low data')
-        self.auto_data.setToolTip('Cloudflare checks upload and download with synthetic data. Low data uses local duplex and may send reply text to Edge TTS.')
-        self.auto_data.setChecked(settings.auto_voice_data)
-        self.auto_data.toggled.connect(lambda on: self.fallback.setChecked(False) if on else None)
-        self.fallback.toggled.connect(lambda on: self.auto_data.setChecked(False) if on else None)
-        if self.auto_data.isChecked():
-            self.fallback.setChecked(False)
-        layout.addRow(self.auto_data)
-        layout.addRow(self.fallback)
         self.quick_controls = QCheckBox('Enable 5 Quick Controls (Wi-Fi, Bluetooth, Brightness, Volume, YouTube)')
         self.quick_controls.setChecked(getattr(settings, 'quick_controls_enabled', True))
         layout.addRow(self.quick_controls)
@@ -155,15 +140,12 @@ class SettingsDialog(QDialog):
         self.autostart.setChecked(bool(getattr(settings, 'auto_start_windows', False)))
         layout.addRow(self.autostart)
         self.pause = QSpinBox()
-        self.pause.setRange(400, 1500)
+        self.pause.setRange(250, 1500)
         self.pause.setSingleStep(50)
         self.pause.setSuffix(' ms')
         self.pause.setValue(settings.voice_pause_ms)
-        self.pause.setToolTip("Gemini silence timeout. Hybrid VAD can finish clear speech up to 100 ms earlier at 400–500 ms.")
+        self.pause.setToolTip("Silence timeout before pet replies (default 320 ms).")
         layout.addRow('End-of-Speech Pause', self.pause)
-        self._mic_allowed = not settings.privacy_locked
-        self._mic_btn = QPushButton(self)
-        self._mic_btn.hide()
 
         # Tab 2: Mic & Audio Quality
         self.audio = AudioPanel(self, settings)
@@ -360,20 +342,14 @@ class SettingsDialog(QDialog):
         footer.addWidget(buttons)
         outer.addLayout(footer)
         root.addLayout(outer, 1)
-        self._mic_test_active = False
         self._shortcut_conflict = False
-        self.mic_test.connect(self._on_mic_test_changed)
         self._check_shortcut_conflicts()
         self._refresh_memory_list()
         self._refresh_reminder_list()
 
-    def _on_mic_test_changed(self, active: bool):
-        self._mic_test_active = bool(active)
-        self._sync_save_enabled()
-
     def _sync_save_enabled(self):
         if self._save_btn is not None:
-            self._save_btn.setEnabled(not self._mic_test_active and not self._shortcut_conflict)
+            self._save_btn.setEnabled(not self._shortcut_conflict)
 
     def _check_shortcut_conflicts(self, *_):
         seen = {}
@@ -522,8 +498,8 @@ class SettingsDialog(QDialog):
             underline_drag_trigger=self.underline_trigger.currentText(),
             voice_one_turn=self.one_turn.isChecked(),
             barge_in_enabled=self.barge.isChecked(),
-            auto_voice_data=self.auto_data.isChecked(),
-            prefer_fallback_voice=self.fallback.isChecked(),
+            auto_voice_data=False,
+            prefer_fallback_voice=False,
             voice_pause_ms=self.pause.value(),
             auto_memory_enabled=self.auto_memory.isChecked(),
             memory_enabled=self.auto_memory.isChecked(),
@@ -549,8 +525,8 @@ class DesktopPetApp(QObject):
         super().__init__()
         self.app = app
         self._settings = load_settings()
-        if self._settings.auto_voice_data:
-            self._settings.prefer_fallback_voice = False
+        self._settings.auto_voice_data = False
+        self._settings.prefer_fallback_voice = False
         self._locked = self._settings.privacy_locked
         self.busy = False
         self._voice_requested = False
@@ -567,17 +543,8 @@ class DesktopPetApp(QObject):
 
         self.text = GeminiTextClient(self._settings, memory_engine=self.memory_engine, tool_executor=self.tool_executor)
         self.live = GeminiLiveManager(self._settings, memory_engine=self.memory_engine, tool_executor=self.tool_executor)
-        self.fallback = FallbackVoiceManager(self._settings, memory_engine=self.memory_engine, tool_executor=self.tool_executor)
 
         self.network = NetworkMonitor()
-        self.speed = AutoVoice()
-        self._switch_pending = False
-        self._speed_timer = QTimer(self)
-        self._speed_timer.setInterval(60000)
-        self._speed_timer.timeout.connect(lambda: self._probe_voice() if self._voice_requested else self._speed_timer.stop())
-        self.live.want_low = self._low_data
-        self.fallback.upload_rate = lambda: self.speed.upload if self._settings.auto_voice_data else 256
-        self.fallback.want_live = lambda: self._settings.auto_voice_data and not self.speed.low
         self.proactive_speaker = ProactiveSpeaker(
             self._settings,
             is_online_fn=lambda: self.network.is_online,
@@ -612,13 +579,9 @@ class DesktopPetApp(QObject):
         self.live.assistant_transcript.connect(self._chat.append_voice_answer)
         self.live.user_transcript.connect(self._chat.append_voice_chunk)
         self.live.turn_finished.connect(self._chat.finish_voice_turn)
-        self.fallback.user_transcript.connect(self._chat.show_low_transcript)
-        self.live.quota_exhausted.connect(self.start_fallback)
-        self.fallback.assistant_reply.connect(self.reply)
-        for voice in (self.live, self.fallback):
-            voice.error_occurred.connect(self.error)
-            voice.state_changed.connect(self.voice_state)
-            voice.status_message.connect(self.voice_status)
+        self.live.error_occurred.connect(self.error)
+        self.live.state_changed.connect(self.voice_state)
+        self.live.status_message.connect(self.voice_status)
 
         # Proactive reminder UI signals
         self.proactive_speaker.state_changed.connect(self._pet.set_core_state)
@@ -665,7 +628,6 @@ class DesktopPetApp(QObject):
 
     def _apply_settings(self, new_settings) -> None:
         self.live.stop_session()
-        self.fallback.stop()
         if self._settings.effective_api_key() != new_settings.effective_api_key():
             new_settings.last_live_model = ""
         self._settings = new_settings
@@ -680,28 +642,12 @@ class DesktopPetApp(QObject):
             sound_enabled=bool(getattr(self._settings, 'sound_cues_enabled', True)),
             locked=self._locked, blocked_apps=self._settings.blocked_apps,
         )
-        for client in (self.text, self.live, self.fallback):
+        for client in (self.text, self.live):
             client.update_settings(self._settings)
-        if not self._is_headless_test():
-            self._prepare_voice()
         self._pet.set_pet_size(self._settings.pet_size)
         self._pet.set_companion(self._settings.skin, companion.level(self._settings))
         self._chat.voice_language = self._settings.language
         self._chat.set_pet_name(self._settings.pet_name)
-
-    def _low_data(self):
-        return self.speed.low if self._settings.auto_voice_data else self._settings.prefer_fallback_voice
-
-    def _probe_voice(self):
-        if self._settings.auto_voice_data and not self._locked and not self._is_headless_test():
-            self.speed.refresh()
-
-    def _prepare_voice(self):
-        self._probe_voice()
-        if self._settings.prefer_fallback_voice:
-            self.fallback.preload()
-        if not self._settings.prefer_fallback_voice:
-            self.live.preload()
 
     def _finish_startup_reveal(self) -> None:
         self._pet.place_default_position(self._settings.pet_x, self._settings.pet_y)
@@ -723,18 +669,14 @@ class DesktopPetApp(QObject):
                 'Your local memory and reminders file was damaged, so a new one was started. '
                 'The old file is kept as brain.damaged.db. Please set your reminders again.')
         self.voice_status('Mic OFF — click pet or press shortcut')
-        if not self._is_headless_test():
-            QTimer.singleShot(100, self._prepare_voice)
 
     def _on_screen_vision_toggled(self, enabled: bool) -> None:
         if enabled and self._locked:
             self._chat.set_screen_vision(False)
             self.live.set_live_screen_enabled(False)
-            self.fallback.set_live_screen_enabled(False)
             self.voice_status('Screen locked — press Privacy Lock shortcut to unlock')
             return
         self.live.set_live_screen_enabled(enabled)
-        self.fallback.set_live_screen_enabled(enabled)
         self.voice_status('Live Screen Vision: ON' if enabled else 'Live Screen Vision: OFF')
 
     def trigger_direct_highlight(self) -> None:
@@ -782,17 +724,8 @@ class DesktopPetApp(QObject):
             self.live.send_screen_bundle(bundle, prompt_hint=prompt)
             return
 
-        if self.fallback.is_active():
-            self.fallback.stop(wait=True)
-
-        self._probe_voice()
-        self._speed_timer.start()
-        if self._low_data():
-            self._pet.show_bubble('Explaining underlined area...')
-            self.fallback.start_turn(bundle=bundle, prompt_hint=prompt, auto_explain=True)
-        else:
-            self._pet.show_bubble('Mic ON — explaining underlined area...')
-            self.live.start_session(initial_bundle=bundle, initial_prompt=prompt)
+        self._pet.show_bubble('Mic ON — explaining underlined area...')
+        self.live.start_session(initial_bundle=bundle, initial_prompt=prompt)
 
     def _play_futuristic_launch(self, on_done) -> None:
         from src.launch_animation import FuturisticLaunchOverlay
@@ -814,9 +747,7 @@ class DesktopPetApp(QObject):
         self._settings_open = True
         self.hotkeys.clear()
         self._voice_requested = False
-        self._switch_pending = False
         self.live.stop_session(wait=True)
-        self.fallback.stop()
         self._chat.hide()
         wizard = OnboardingWizard(self._settings)
         accepted = wizard.open_in_front()
@@ -882,12 +813,9 @@ class DesktopPetApp(QObject):
         self._settings_open = True
         self.hotkeys.clear()
         self._voice_requested = False
-        self._switch_pending = False
         self.live.stop_session(wait=True)
-        self.fallback.stop()
         self._chat.hide()
         dialog = SettingsDialog(self._settings, brain_db=self.brain_db, tool_executor=self.tool_executor)
-        dialog._mic_allowed = not self._locked and not self.live.is_active() and not self.fallback.is_active()
         bring_window_to_front(dialog)
         accepted = dialog.exec()
         rerun_setup = getattr(dialog, 'rerun_setup_requested', False)
@@ -979,30 +907,11 @@ class DesktopPetApp(QObject):
         self._pet.play_action_fx('error', 2000)
         self._chat.append_system_note(message)
 
-    def _resume_voice(self):
-        if not self._switch_pending:
-            return
-        if not self._voice_requested or self._locked or self._settings_open:
-            self._switch_pending = False
-            return
-        if self.live.is_active() or self.fallback.is_active():
-            QTimer.singleShot(30, self._resume_voice)
-            return
-        self._switch_pending = False
-        self._route_voice()
-
     def voice_state(self, state):
-        if state == 'switch':
-            if self._voice_requested and not self._locked and not self._settings_open:
-                self._switch_pending = True
-                self.voice_status('Switching voice mode…')
-                QTimer.singleShot(30, self._resume_voice)
-            return
         self._pet.set_core_state(state)
         self._chat.set_voice_active(state in ('listening', 'thinking', 'speaking'))
         if state == 'idle':
             self._chat.finish_voice_turn()
-            self._speed_timer.stop()
             self._voice_requested = False
             self.voice_status('Mic OFF — click pet or press shortcut')
         elif state == 'listening':
@@ -1015,12 +924,9 @@ class DesktopPetApp(QObject):
     def toggle_voice(self):
         if self._settings_open:
             return
-        if self._switch_pending or self.live.is_active() or self.fallback.is_active():
-            self._switch_pending = False
-            self._speed_timer.stop()
+        if self.live.is_active():
             self._voice_requested = False
             self.live.stop_session()
-            self.fallback.stop()
             self.voice_status('Stopping mic...')
             return
         if self._locked:
@@ -1032,26 +938,7 @@ class DesktopPetApp(QObject):
         self._voice_requested = True
         self._pet.show()
         self.voice_status('Connecting voice...')
-        self._route_voice()
-
-    def _route_voice(self):
-        self._probe_voice()
-        self._speed_timer.start()
-        if self._low_data():
-            self.voice_status('Low data • compressed voice')
-            self.start_fallback()
-        else:
-            self.live.start_session()
-
-    def start_fallback(self, *args):
-        self.live.stop_session()
-        if self._voice_requested and not self._locked and not self._settings_open:
-            bundle = args[0] if len(args) >= 1 else None
-            prompt_hint = args[1] if len(args) >= 2 else ''
-            if bundle is not None:
-                self.fallback.start_turn(bundle=bundle, prompt_hint=prompt_hint, auto_explain=True)
-            else:
-                self.fallback.start_turn()
+        self.live.start_session()
 
     def toggle_lock(self):
         self._locked = not self._locked
@@ -1059,10 +946,8 @@ class DesktopPetApp(QObject):
         if self._locked:
             self._voice_requested = False
             self.live.set_live_screen_enabled(False)
-            self.fallback.set_live_screen_enabled(False)
             self._chat.set_screen_vision(False)
             self.live.stop_session()
-            self.fallback.stop()
             self.text.cancel_images()
             self.direct_draw.hide()
         self.underline_monitor.configure(
@@ -1076,9 +961,7 @@ class DesktopPetApp(QObject):
         self._pet.show_bubble('Privacy locked' if self._locked else 'Privacy unlocked')
 
     def shutdown(self):
-        self._speed_timer.stop()
         self._voice_requested = False
-        self._switch_pending = False
         self.live.close_preload()
         self.hotkeys.close()
         self.underline_monitor.stop()
@@ -1086,7 +969,6 @@ class DesktopPetApp(QObject):
         self.reminder_engine.stop()
         self.network.stop()
         self.live.stop_session()
-        self.fallback.stop()
         self._settings.pet_x, self._settings.pet_y = self._pet.x(), self._pet.y()
         save_settings(self._settings)
         self.brain_db.close()

@@ -93,6 +93,10 @@ def blocked_visible(wins, rect, rules):
     return False
 
 
+_PID_NAME_CACHE = {}  # pid -> (name, monotonic_ts)
+_OCR_ENGINE = None
+
+
 def windows():
     """Visible external windows, front to back. No titles leave this module."""
     import ctypes
@@ -101,6 +105,9 @@ def windows():
     import win32gui as gui
     import win32process
     result = []
+    now = time.monotonic()
+    if len(_PID_NAME_CACHE) > 256:
+        _PID_NAME_CACHE.clear()
     def visit(hwnd, _):
         if not gui.IsWindowVisible(hwnd) or gui.IsIconic(hwnd):
             return True
@@ -119,10 +126,15 @@ def windows():
             rect = gui.GetWindowRect(hwnd)
         if rect[2] <= rect[0] or rect[3] <= rect[1]:
             return True
-        try:
-            app = psutil.Process(pid).name()
-        except psutil.Error:
-            app = ""
+        cached = _PID_NAME_CACHE.get(pid)
+        if cached is not None and (now - cached[1]) < 5.0:
+            app = cached[0]
+        else:
+            try:
+                app = psutil.Process(pid).name()
+            except psutil.Error:
+                app = ""
+            _PID_NAME_CACHE[pid] = (app, now)
         result.append(Window(hwnd, app, gui.GetWindowText(hwnd), rect,
                              not gui.GetWindowLong(hwnd, -20) & 0x80020))  # layered or click-through
         return True
@@ -188,23 +200,33 @@ def mask_lines(image, entries):
     return count
 
 
-def local_scan(image):
-    import numpy as np
+def _get_ocr_engine():
+    global _OCR_ENGINE
+    if _OCR_ENGINE is not None:
+        return _OCR_ENGINE
     try:
         from rapidocr import RapidOCR
-        engine = RapidOCR(params={
+        _OCR_ENGINE = ("v3", RapidOCR(params={
             "EngineConfig.onnxruntime.intra_op_num_threads": 2,
             "EngineConfig.onnxruntime.inter_op_num_threads": 1,
-        })
+        }))
+    except ImportError:
+        from rapidocr_onnxruntime import RapidOCR
+        _OCR_ENGINE = ("v2", RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1))
+    return _OCR_ENGINE
+
+
+def local_scan(image):
+    import numpy as np
+    kind, engine = _get_ocr_engine()
+    if kind == "v3":
         result = engine(np.asarray(image), use_cls=False)
         boxes = getattr(result, "boxes", None)
         txts = getattr(result, "txts", None)
         if boxes is None or txts is None or len(txts) == 0:
             raise ValueError("No readable text")
         lines = [(box, txt) for box, txt in zip(boxes, txts)]
-    except ImportError:
-        from rapidocr_onnxruntime import RapidOCR
-        engine = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
+    else:
         lines, _ = engine(np.asarray(image), use_cls=False)
         if not lines:
             raise ValueError("No readable text")

@@ -42,7 +42,7 @@ class _SmoothSpriteCanvas(QWidget):
         self.setFixedSize(size_px, size_px)
 
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(66)  # Adaptive FPS: 15 FPS idle, 30 FPS active, 5 FPS sleep
+        self._anim_timer.setInterval(100)  # Adaptive FPS: 10 FPS idle, 30 FPS active, 3 FPS sleep
         self._anim_timer.timeout.connect(self._tick_anim)
 
     def _target_interval_ms(self) -> int:
@@ -54,8 +54,8 @@ class _SmoothSpriteCanvas(QWidget):
         ):
             return 33  # ~30 FPS responsive active motion
         if self.anim_state == "sleep":
-            return 200  # ~5 FPS ultra-low CPU while sleeping
-        return 66  # ~15 FPS low-CPU idle
+            return 333  # ~3 FPS ultra-low CPU while sleeping
+        return 100  # ~10 FPS low-CPU idle
 
     def _tick_anim(self) -> None:
         target = self._target_interval_ms()
@@ -449,7 +449,7 @@ class PetWindow(QWidget):
                 return self._movie_for("idle") if key != "idle" else None
             movie = QMovie(str(path))
             movie.setScaledSize(QSize(px, px))
-            movie.setCacheMode(QMovie.CacheMode.CacheAll)
+            movie.setCacheMode(QMovie.CacheMode.CacheNone)
             if key == "sleep":
                 movie.setSpeed(55)
             self._movies[key] = movie

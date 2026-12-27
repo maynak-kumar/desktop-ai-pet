@@ -65,7 +65,7 @@ class ReminderEngine(QObject):
         network: NetworkMonitor,
         speaker: ProactiveSpeaker,
         settings: AppSettings,
-        poll_interval_seconds: float = 5.0,
+        poll_interval_seconds: float = 15.0,
         reconnect_delay_seconds: float = 2.5,
         parent=None,
     ):

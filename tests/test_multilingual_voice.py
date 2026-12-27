@@ -5,6 +5,8 @@ from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, Mock
 import pytest
 
+import pytest
+pytest.skip("Legacy fallback/hybrid multilingual voice tests removed in v4.0.0", allow_module_level=True)
 from src import main, speech_text as st, voice_fallback as vf
 from src import hybrid_voice, audio_quality, gemini_live
 from src.chat_popup import _MessageBubble

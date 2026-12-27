@@ -86,10 +86,9 @@ class HybridVad:
     """Signal once for a confident turn. Gemini automatic VAD always stays on."""
     def __init__(self, settings):
         self.enabled = settings.hybrid_vad and settings.audio_mode != "Low CPU"
-        pause = max(400, min(1500, settings.voice_pause_ms))
-        # Allow a small head start for clear speech at the fast presets.
-        # A deliberately longer pause must still be respected.
-        silence = pause - 100 if pause <= 500 and settings.audio_mode != "Noisy Room" else pause
+        pause = max(250, min(1500, settings.voice_pause_ms))
+        # Trigger end-of-turn crisply once the user finishes speaking.
+        silence = max(200, pause - 120) if pause <= 500 and settings.audio_mode != "Noisy Room" else pause
         self.required = silence * 16
         self.reset()
 
@@ -100,18 +99,18 @@ class HybridVad:
         if not self.enabled or cleaner.detector is None:
             self.reset()
             return False
-        # Count actual samples, not scheduling time. The detector's hangover
-        # already covers part of the silence, so do not add it a second time.
-        if cleaner.prob >= .60 and cleaner.active:
+        # Count actual samples, not scheduling time. Ignore faint room hum
+        # below 0.16 so silence accumulation doesn't keep resetting.
+        if cleaner.prob >= .32 and cleaner.active:
             self.voiced += samples
             self.quiet = 0
-        elif cleaner.prob >= .12:
+        elif cleaner.prob >= .16:
             self.quiet = 0
         else:
             self.quiet += samples
-            if self.voiced < 1920 and self.quiet >= 1280:
+            if self.voiced < 1600 and self.quiet >= 1280:
                 self.reset()
-            elif self.quiet >= self.required and not cleaner.active:
+            elif self.voiced >= 1600 and self.quiet >= self.required:
                 self.reset()
                 return True
         return False

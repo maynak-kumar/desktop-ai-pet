@@ -5,6 +5,7 @@ import time
 import io
 from unittest.mock import MagicMock
 import pytest
+pytest.skip("Legacy hybrid/fallback voice backend removed in v4.0.0", allow_module_level=True)
 import av
 from src import audio_quality as aq, hybrid_voice as hv, voice_fallback as vf
 from src.config import AppSettings

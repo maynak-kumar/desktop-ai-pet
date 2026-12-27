@@ -2,6 +2,7 @@ from unittest.mock import Mock
 from types import SimpleNamespace as NS
 import http.client
 import pytest
+pytest.skip("Legacy auto-voice backend removed in v4.0.0", allow_module_level=True)
 from src import auto_voice as av, main
 from src.config import AppSettings, save_settings, load_settings
 

@@ -39,7 +39,7 @@ SPK_SAMPLE_RATE = 24000
 MIC_CHUNK_FRAMES = 320  # 20 ms at 16 kHz
 SPK_CHUNK_FRAMES = 480  # 20 ms at 24 kHz
 QUOTA_COOLDOWN_SECONDS = 600  # Remember exhausted Live model for 10 min before retrying
-SPEAKER_ECHO_TAIL_SECONDS = 0.25  # Short echo-tail guard after speaker finishes
+SPEAKER_ECHO_TAIL_SECONDS = 0.15  # Short echo-tail guard after speaker finishes
 HEADPHONE_ECHO_TAIL_SECONDS = 0.08
 INITIAL_CUE_MUTE_SECONDS = 0.0    # Manual activation has no chime to clip the first syllable.
 
@@ -632,12 +632,12 @@ class GeminiLiveManager(QObject):
             latest = self._latest
             self._latest = (None, "")
             self._pending_initial_bundle = None
-            if self._preloading and not handoff_to_fallback and not self._settings.prefer_fallback_voice:
+            if self._preloading and not handoff_to_fallback:
                 self._warmup.prepare(self._settings)
             if handoff_to_fallback and not self._stop_event.is_set():
-                self.quota_exhausted.emit(*latest)
+                self.error_occurred.emit("Live voice quota/model unavailable. Check API key or try again shortly.")
             elif not self._restarting:
-                self.state_changed.emit("switch" if self._switch_mode and not self._stop_event.is_set() else "idle")
+                self.state_changed.emit("idle")
 
     def _get_valid_resumption_handle(self) -> Optional[str]:
         now = time.time()
@@ -698,13 +698,16 @@ class GeminiLiveManager(QObject):
         self.state_changed.emit("thinking")
         self.status_message.emit(f"Connecting to {model_name}...")
 
+        # Warm up Silero VAD + WebRTC DSP in parallel with WebSocket handshake.
+        warmup_task = asyncio.create_task(self._warmup.take(self._settings))
         async with client.aio as api, api.live.connect(
             model=model_name,
             config=live_config,
         ) as session:
             if self._stop_event.is_set():
+                warmup_task.cancel()
                 return
-            echo, cleaner = await self._warmup.take(self._settings)
+            echo, cleaner = await warmup_task
             if self._stop_event.is_set():
                 return
             self._session_active = True
@@ -1140,9 +1143,6 @@ class GeminiLiveManager(QObject):
                     reply_done.clear()
                     if self._settings.voice_one_turn:
                         self.status_message.emit("Jawab poora — mic OFF")
-                        return
-                    if self.want_low() and not self._live_screen_enabled and not cleaner.active:
-                        self._switch_mode = True
                         return
                     self.state_changed.emit("listening")
 

@@ -31,10 +31,17 @@ class RenderReference:
         self.lock = threading.Lock()
         self.output_ms = 0
         self.input_ms = 0
+        self._np = None
+        self._resample_poly = None
 
     def feed(self, data):
-        from scipy.signal import resample_poly
-        import numpy as np
+        if self._resample_poly is None:
+            from scipy.signal import resample_poly
+            import numpy as np
+            self._resample_poly = resample_poly
+            self._np = np
+        np = self._np
+        resample_poly = self._resample_poly
         # 240 samples per 10 ms @ 24 kHz. Preserve partial packet boundaries.
         with self.lock:
             self.partial.extend(data)
@@ -99,12 +106,12 @@ class Interruption:
         while self.samples - len(self.lead[0]) // 2 >= 4800:
             self.samples -= len(self.lead.popleft()) // 2
         # A click or loud speaker leak alone must not bypass the neural detector.
-        threshold = (120 if self.headphones else 260) / cleaner.sensitivity
+        threshold = (85 if self.headphones else 190) / cleaner.sensitivity
         voiced = cleaner.active and cleaner.raw_level >= threshold
         if cleaner.detector is not None:
-            voiced = voiced and cleaner.prob >= (.40 if self.headphones else .60)
+            voiced = voiced and cleaner.prob >= (.30 if self.headphones else .48)
         elif not self.headphones:
-            voiced = voiced and cleaner.raw_level >= max(525, cleaner.noise * 4)
+            voiced = voiced and cleaner.raw_level >= max(360, cleaner.noise * 3.2)
         self.hits = self.hits + count if voiced else 0
         if self.hits < (960 if self.headphones else 1600):
             return None

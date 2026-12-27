@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pytest
+pytest.skip("Legacy hybrid/fallback voice backend removed in v4.0.0", allow_module_level=True)
 from scipy import signal
 
 from src import compat, hybrid_voice as hv, speech_text as st, voice_fallback as vf

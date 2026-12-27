@@ -60,7 +60,7 @@ def _trigger_modifiers_held(trigger: str) -> bool:
 class DirectUnderlineMonitor(QObject):
     """Lightweight dual-rate modifier + mouse-drag neon underline monitor (no global hooks)."""
 
-    _IDLE_POLL_MS = 45    # ~22 Hz idle check (~0% CPU)
+    _IDLE_POLL_MS = 80    # ~12.5 Hz idle check (low CPU wakeups)
     _ACTIVE_POLL_MS = 8   # ~120 FPS smooth tracking while dragging
 
     bundle_ready = Signal(object)  # CaptureBundle

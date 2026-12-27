@@ -35,12 +35,13 @@ def test_previous_zip_upgrades_to_continuous_once(tmp_path):
     }))
     settings = load_settings(tmp_path)
     assert not settings.voice_one_turn and settings.live_idle_timeout_seconds == 0
-    assert settings.voice_pause_ms == 900 and settings.voice_controls_version == 4
+    assert settings.voice_pause_ms == 900 and settings.voice_controls_version == 5
     settings.voice_one_turn = True  # A later explicit choice still persists.
     save_settings(settings, tmp_path)
     assert load_settings(tmp_path).voice_one_turn
 
 
+@pytest.mark.skip(reason="Legacy fallback voice backend removed in v4.0.0")
 def test_fallback_continues_until_manual_stop(monkeypatch):
     from src.voice_fallback import FallbackVoiceManager
     voice = FallbackVoiceManager(AppSettings(api_key='test'))
@@ -85,6 +86,7 @@ def test_bad_shortcuts(key):
         parse_shortcut(key)
 
 
+@pytest.mark.skip(reason="Legacy fallback voice backend removed in v4.0.0")
 def test_click_toggle_and_stale_fallback(monkeypatch):
     monkeypatch.setattr(main, 'load_settings', lambda: AppSettings(api_key='test'))
     monkeypatch.setattr(main, 'save_settings', lambda *_: None)
@@ -209,8 +211,6 @@ def test_direct_highlight_auto_mic_no_chat_popup(monkeypatch):
     owner.live.start_session = Mock()
     owner.live.send_screen_bundle = Mock()
     owner.live.is_active = Mock(return_value=False)
-    owner.fallback.start_turn = Mock()
-    owner.fallback.is_active = Mock(return_value=False)
     bundle = CaptureBundle(
         full_jpeg=b'full', crop_jpeg=b'crop', cursor_pos=(10, 10), mode='underline', capture_id=1
     )
@@ -226,6 +226,7 @@ def test_direct_highlight_auto_mic_no_chat_popup(monkeypatch):
         owner.shutdown()
 
 
+@pytest.mark.skip(reason="Legacy fallback voice backend removed in v4.0.0")
 def test_fallback_auto_explain_then_listens_for_followup(monkeypatch):
     from src.screen_overlay import CaptureBundle
     from src.voice_fallback import FallbackVoiceManager
@@ -323,11 +324,11 @@ def test_live_first_underline_atomic_and_live_screen_stream(monkeypatch):
 def test_fresh_mic_defaults_and_auto_noise_tracking(tmp_path):
     from src.audio_quality import Cleaner
     settings = load_settings(tmp_path)
-    assert settings.audio_mode == "Auto" and settings.mic_sensitivity == 100
+    assert settings.audio_mode == "Auto" and settings.mic_sensitivity == 135
     assert settings.barge_in_enabled and settings.full_duplex
     assert not settings.prefer_fallback_voice and not settings.voice_one_turn
     vad = compat.live_config(settings)["realtime_input_config"]["automatic_activity_detection"]
-    assert vad["silence_duration_ms"] == 500
+    assert vad["silence_duration_ms"] == 320
     c = Cleaner(settings)
     for _ in range(30):
         c.process(bytes(640))
@@ -343,18 +344,17 @@ def test_upgrade_previous_mic_pro_and_keep_later_choices(tmp_path):
     assert upgraded.full_duplex and upgraded.barge_in_enabled
     assert not upgraded.prefer_fallback_voice and upgraded.audio_mode == "Auto"
     assert upgraded.mic_name == "USB" and upgraded.mic_floor == 87
-    assert upgraded.privacy_locked and upgraded.voice_pause_ms == 500
+    assert upgraded.privacy_locked and upgraded.voice_pause_ms == 320
     app = main.QApplication.instance() or main.QApplication([])
     dialog = main.SettingsDialog(upgraded)
     try:
         dialog.barge.setChecked(False)
         dialog.audio.mode.setCurrentText("Low CPU")
-        dialog.fallback.setChecked(True)
         dialog.pause.setValue(650)
         save_settings(dialog.build_updated_settings(), tmp_path)
         restored = load_settings(tmp_path)
         assert not restored.full_duplex and not restored.barge_in_enabled
-        assert restored.prefer_fallback_voice and restored.audio_mode == "Low CPU"
+        assert restored.audio_mode == "Low CPU"
         assert restored.voice_pause_ms == 650 and restored.privacy_locked
     finally:
         dialog.close()

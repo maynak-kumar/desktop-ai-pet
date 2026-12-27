@@ -100,6 +100,7 @@ def test_settings(tmp_path):
     for k in ("audio_mode","mic_name","mic_floor","mic_sensitivity","speaker_eq","voice_speed","voice_volume"):
         assert getattr(saved,k)==getattr(s,k)
 
+@pytest.mark.skip(reason="Legacy fallback voice backend removed in v4.0.0")
 def test_fallback_audio_device(monkeypatch):
     import sounddevice as sd
     from src.voice_fallback import FallbackVoiceManager

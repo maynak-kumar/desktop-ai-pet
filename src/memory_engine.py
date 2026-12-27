@@ -125,7 +125,7 @@ class MemoryEngine:
         db: BrainDB,
         settings: AppSettings,
         language_tracker: Optional[LanguageTracker] = None,
-        extract_every_n_turns: int = 2,
+        extract_every_n_turns: int = 6,
     ):
         self.db = db
         self._settings = settings

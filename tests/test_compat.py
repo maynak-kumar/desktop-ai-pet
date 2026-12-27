@@ -143,6 +143,7 @@ def test_streaming_chat_uses_backup(monkeypatch):
     assert chunks == ["Hello"] and not errors
 
 
+@pytest.mark.skip(reason="Legacy fallback voice backend removed in v4.0.0")
 def test_fallback_keeps_text_when_tts_fails(monkeypatch):
     pytest.importorskip("PySide6.QtCore")
     from src.voice_fallback import FallbackVoiceManager

@@ -61,9 +61,9 @@ class CaptureBundle:
     captured_at: float = 0.0
 
 
-def _encode_jpeg(img: Image.Image, quality: int = 84) -> bytes:
+def _encode_jpeg(img: Image.Image, quality: int = 84, optimize: bool = False) -> bytes:
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=True)
+    img.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=optimize)
     return buf.getvalue()
 
 
@@ -106,13 +106,14 @@ def _extract_smart_2x_crop(
     return cropped.resize((crop_size, crop_size), Image.Resampling.LANCZOS)
 
 
-def _resize_full_screen(img: Image.Image, max_width: int = MAX_FULL_WIDTH) -> Image.Image:
+def _resize_full_screen(img: Image.Image, max_width: int = MAX_FULL_WIDTH, fast: bool = False) -> Image.Image:
     w, h = img.size
     if w <= max_width:
         return img
     scale = max_width / float(w)
     new_h = max(1, int(round(h * scale)))
-    return img.resize((max_width, new_h), Image.Resampling.LANCZOS)
+    resample = Image.Resampling.BILINEAR if fast else Image.Resampling.LANCZOS
+    return img.resize((max_width, new_h), resample)
 
 
 def annotate_cursor_and_crop(
@@ -367,14 +368,14 @@ def capture_live_frame(
         if blocked_on_monitor(mon, blocked_apps):
             return None
         raw = sct.grab(mon)
-        if blocked_on_monitor(mon, blocked_apps):
+        if _is_blocked_window_title(_active_window_title(), blocked_apps):
             return None
         img = Image.frombytes("RGB", raw.size, raw.rgb)
 
     fingerprint = img.convert("L").resize((16, 16), Image.Resampling.BILINEAR).tobytes()
-    resized = _resize_full_screen(img, max_width=max_width)
+    resized = _resize_full_screen(img, max_width=max_width, fast=True)
     stamped = _stamp_capture_badge(resized, 0, f"LIVE SCREEN | {title}" if title else "LIVE SCREEN")
-    return _encode_jpeg(stamped, quality=quality), fingerprint
+    return _encode_jpeg(stamped, quality=quality, optimize=False), fingerprint
 
 
 

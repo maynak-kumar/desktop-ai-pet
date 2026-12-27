@@ -140,13 +140,21 @@ def ordered(settings, kind, catalog):
 
 
 def candidates(settings, kind):
-    try:
-        catalog = discover(settings.effective_api_key())
-    except Exception as exc:
-        if failure(exc) in ("key", "network", "install"):
-            raise
-        catalog = None
-    return ordered(settings, kind, catalog)
+    key = settings.effective_api_key()
+    token = hashlib.sha256(key.encode()).digest()
+    with _lock:
+        expires, cached = _cache.get(token, (0, None))
+        if expires > time.monotonic() and cached is not None:
+            return ordered(settings, kind, cached)
+    # Don't block the first voice/text reply on a synchronous models.list()
+    # round-trip. Use known fast defaults immediately and warm cache in background.
+    def _bg_warm():
+        try:
+            discover(key)
+        except Exception:
+            pass
+    threading.Thread(target=_bg_warm, name="ModelCatalogWarm", daemon=True).start()
+    return ordered(settings, kind, None)
 
 
 _no_thinking_control = set()
@@ -214,9 +222,9 @@ def live_config(settings, handle=None, system_instruction=None, tools=None, mode
             "automatic_activity_detection": {
                 "disabled": False,
                 "start_of_speech_sensitivity": "START_SENSITIVITY_LOW" if settings.audio_mode == "Noisy Room" else "START_SENSITIVITY_HIGH",
-                "end_of_speech_sensitivity": "END_SENSITIVITY_LOW",
+                "end_of_speech_sensitivity": "END_SENSITIVITY_LOW" if settings.audio_mode == "Noisy Room" else "END_SENSITIVITY_HIGH",
                 "prefix_padding_ms": 200,
-                "silence_duration_ms": max(400, min(1500, settings.voice_pause_ms)),
+                "silence_duration_ms": max(250, min(1500, settings.voice_pause_ms)),
             },
         },
     }

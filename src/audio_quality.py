@@ -70,8 +70,8 @@ class Cleaner:
     def __init__(self,settings,echo=None):
         self.mode=getattr(settings,"audio_mode","Auto")
         self.echo=echo if self.mode not in ("Headphones","Low CPU") else None
-        self.sensitivity=np.clip(getattr(settings,"mic_sensitivity",100),50,180)/100
-        self.noise=float(np.clip(getattr(settings,"mic_floor",55),8,2000))
+        self.sensitivity=np.clip(getattr(settings,"mic_sensitivity",135),50,220)/100
+        self.noise=float(np.clip(getattr(settings,"mic_floor",25),8,2000))
         self.gain=1.
         self.prob=0.
         self.apm=None
@@ -122,8 +122,8 @@ class Cleaner:
             x,self.state=signal.sosfilt(self.sos,x,zi=self.state)
         level=rms(x)
         self.raw_level=level
-        ratio={"Noisy Room":2.8,"Quiet Room":1.25,"Headphones":1.35,"Auto":1.75}.get(self.mode,1.75)
-        threshold=max(65,self.noise*ratio)/self.sensitivity
+        ratio={"Noisy Room":2.4,"Quiet Room":1.15,"Headphones":1.2,"Auto":1.35}.get(self.mode,1.35)
+        threshold=max(28,self.noise*ratio)/self.sensitivity
         self.prob=0.
         if self.detector is not None:
             try:
@@ -131,24 +131,22 @@ class Cleaner:
             except Exception as exc:
                 self.detector=None
                 log.warning("Switching to energy detection: %s",exc)
-        vad_threshold=(.42 if self.mode=="Noisy Room" else .18)/self.sensitivity
+        vad_threshold=(.35 if self.mode=="Noisy Room" else .11)/self.sensitivity
         speech=self.prob>=vad_threshold
-        # A low voice can score below Silero's normal threshold. Let sustained
-        # energy above the learned floor confirm it, while short clicks remain
-        # blocked by the onset accumulator below.
-        quiet_energy=level>=max(48.,threshold*.72) and self.prob>=.08
+        # Allow soft/whispered speech with lower energy and lower Silero confidence.
+        quiet_energy=level>=max(22.,threshold*.60) and self.prob>=.04
         low_energy_speech=False
         if self.detector is not None and self.mode!="Low CPU":
             low_energy_speech=quiet_energy and not speech
             speech=speech or low_energy_speech
         if self.detector is None:
             speech=level>threshold
-        # Reject isolated impacts while retaining the start in capture pre-roll.
+        # Reject isolated clicks while preserving soft speech onset quickly.
         self.onset = min(3200,self.onset+len(x)) if speech else 0
         if self.hang==0 and (self.detector is None or self.mode=="Noisy Room" or low_energy_speech):
-            speech = self.onset>=1280
+            speech = self.onset>=640
         if speech:
-            self.hang=2240
+            self.hang=1920
         else:
             self.hang=max(0,self.hang-len(x))
         self.active=speech or self.hang>0
@@ -166,11 +164,12 @@ class Cleaner:
             else:
                 self.noise=.93*self.noise+.07*min(level,self.noise*2+35)
         if self.apm is not None:
-            # WebRTC already handles noise and gain. Apply only user trim, a
-            # gentle idle gate and a peak ceiling. Do not stack another AGC.
-            quiet = not self.active and not self.onset and level < max(65, self.noise * ratio)
-            idle_gain = {"Noisy Room": .12, "Quiet Room": .26}.get(self.mode, .22)
-            target = self.sensitivity * (idle_gain if quiet else 1.)
+            # Boost active/soft speech clearly, but drop confirmed silence low so
+            # Gemini Live server VAD detects end-of-speech immediately.
+            quiet = not self.active and not self.onset and level < max(28, self.noise * ratio)
+            idle_gain = {"Noisy Room": .08, "Quiet Room": .18}.get(self.mode, .14)
+            boost = np.clip(2400 / max(level, 1.), 1.0, 2.2) if (self.active and level < 1600) else 1.0
+            target = idle_gain if quiet else (self.sensitivity * boost)
             new = target if target > self.gain else self.gain + .5 * (target - self.gain)
             x *= np.linspace(self.gain, new, len(x))
             self.gain = new
@@ -182,17 +181,17 @@ class Cleaner:
                 self.spectrum=np.full_like(mag,self.noise*np.sqrt(len(x))*.45)
             if not self.active and not self.onset and level<threshold*2:
                 self.spectrum=.9*self.spectrum+.1*mag
-            strength=1.35 if self.mode=="Noisy Room" else .85
-            mask=np.clip(1-strength*self.spectrum/(mag+1),.22,1)
+            strength=1.25 if self.mode=="Noisy Room" else .70
+            mask=np.clip(1-strength*self.spectrum/(mag+1),.32,1)
             x=np.fft.irfft(fft*mask,n=len(x))
         if self.active:
-            target=np.clip(2800/max(level,1),.35,5)*self.sensitivity
+            target=np.clip(3200/max(level,1),.40,6.5)*self.sensitivity
         elif level>threshold:
-            target=.7 if self.mode!="Noisy Room" else .45
+            target=.85 if self.mode!="Noisy Room" else .55
         else:
-            target=.12 if self.mode!="Quiet Room" else .35
+            target=.15 if self.mode!="Noisy Room" else .10
         # Smooth gain changes. Clamp loud peaks even on the first frame.
-        new=self.gain+(.65 if target<self.gain else .32)*(target-self.gain)
+        new=self.gain+(.65 if target<self.gain else .38)*(target-self.gain)
         x*=np.linspace(self.gain,new,len(x))
         self.gain=new
         return pcm(x*min(1.,29200/max(1.,float(np.max(np.abs(x))))))

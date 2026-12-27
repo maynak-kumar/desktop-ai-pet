@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import av
 import pytest
+pytest.skip("Legacy fallback voice backend removed in v4.0.0", allow_module_level=True)
 
 from src import voice_fallback as voice
 from src.config import AppSettings

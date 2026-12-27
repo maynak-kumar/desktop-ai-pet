@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 APP_DIR_NAME = "DesktopPetAI"
 BACKUP_NAME = "settings.bak"
-VOICE_CONTROLS_VERSION = 4
+VOICE_CONTROLS_VERSION = 5
 
 DEFAULT_LIVE_MODELS = [
     "gemini-2.5-flash-native-audio-preview-12-2025",
@@ -61,8 +61,8 @@ class AppSettings:
     voice_name: str = "Kore"
     audio_mode: str = "Auto"
     mic_name: str = ""
-    mic_sensitivity: int = 100
-    mic_floor: int = 55
+    mic_sensitivity: int = 135
+    mic_floor: int = 25
     speaker_eq: str = "Clear"
     voice_volume: int = 100
     voice_speed: int = 100
@@ -76,7 +76,7 @@ class AppSettings:
     session_memory_minutes: int = 10
     live_idle_timeout_seconds: int = 0
     prefer_fallback_voice: bool = False
-    auto_voice_data: bool = True
+    auto_voice_data: bool = False
     include_screen_default: bool = False
     screen_mode: str = "Balanced"
     review_before_sharing: bool = False
@@ -110,7 +110,7 @@ class AppSettings:
     barge_in_enabled: bool = True
     full_duplex: bool = True
     voice_one_turn: bool = False
-    voice_pause_ms: int = 500
+    voice_pause_ms: int = 320
     hybrid_vad: bool = True
     voice_controls_version: int = VOICE_CONTROLS_VERSION
     shortcut_privacy_lock: str = "Ctrl+Shift+P"
@@ -234,7 +234,7 @@ def _read_settings(path: Path) -> Optional[AppSettings]:
             if filtered.get("audio_mode") == "Low CPU":
                 filtered["audio_mode"] = defaults.audio_mode
         if version < VOICE_CONTROLS_VERSION:
-            if filtered.get("voice_pause_ms") == 800 or (version < 3 and filtered.get("voice_pause_ms") == 650):
+            if filtered.get("voice_pause_ms") in (500, 650, 800):
                 filtered["voice_pause_ms"] = defaults.voice_pause_ms
             filtered["voice_controls_version"] = VOICE_CONTROLS_VERSION
         if not isinstance(filtered.get("memory_notes", ""), str):

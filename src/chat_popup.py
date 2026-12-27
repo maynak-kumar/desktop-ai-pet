@@ -13,7 +13,6 @@ from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
-    QGraphicsDropShadowEffect,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -36,13 +35,16 @@ QUICK_ACTIONS = [
 ]
 
 
+_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+_CODE_RE = re.compile(r"`([^`]+)`")
+
+
 def _md_to_html(text: str) -> str:
     """Convert lightweight Markdown (**bold**, `code`, newlines) to crisp rich-text HTML."""
     escaped = html.escape(text)
-    escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
-    escaped = re.sub(
-        r"`([^`]+)`",
-        r"<span style='background-color:#232733; color:#A5B4FC; padding:1px 5px; border-radius:4px; "
+    escaped = _BOLD_RE.sub(r"<b>\1</b>", escaped)
+    escaped = _CODE_RE.sub(
+        r"<span style='background-color:#202534; color:#A5B4FC; padding:1px 5px; border-radius:4px; "
         r"font-family:Consolas, monospace;'>\1</span>",
         escaped,
     )
@@ -67,9 +69,9 @@ class _MessageBubble(QFrame):
             self.setStyleSheet(
                 """
                 _MessageBubble {
-                    background-color: #4F46E5;
-                    border: 1px solid #6366F1;
-                    border-radius: 13px;
+                    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #5B53F6, stop:1 #4338CA);
+                    border: 1px solid #7C74FF;
+                    border-radius: 14px;
                     border-bottom-right-radius: 4px;
                 }
                 """
@@ -83,38 +85,38 @@ class _MessageBubble(QFrame):
 
             meta = QLabel(f"You · {ts}", self)
             meta.setAlignment(Qt.AlignmentFlag.AlignRight)
-            meta.setStyleSheet("color: rgba(224, 231, 255, 190); font-size: 9.5px; background: transparent;")
+            meta.setStyleSheet("color: rgba(224, 231, 255, 200); font-size: 9.5px; background: transparent;")
             lay.addWidget(meta)
 
         elif role == "assistant":
             self.setStyleSheet(
                 """
                 _MessageBubble {
-                    background-color: #1B1E26;
-                    border: 1px solid #2A2E39;
-                    border-radius: 13px;
+                    background-color: #161A24;
+                    border: 1px solid #262C3D;
+                    border-radius: 14px;
                     border-bottom-left-radius: 4px;
                 }
                 """
             )
             hdr = QLabel(f"{sender} · {ts}", self)
             hdr.setTextFormat(Qt.TextFormat.PlainText)
-            hdr.setStyleSheet("color: #A5B4FC; font-size: 10.5px; font-weight: 600; background: transparent;")
+            hdr.setStyleSheet("color: #818CF8; font-size: 10.5px; font-weight: 600; background: transparent;")
             lay.addWidget(hdr)
 
             self._body = QLabel(_md_to_html(text), self)
             self._body.setWordWrap(True)
             self._body.setTextFormat(Qt.TextFormat.RichText)
             self._body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            self._body.setStyleSheet("color: #ECEEF2; font-size: 12.5px; line-height: 1.45; background: transparent;")
+            self._body.setStyleSheet("color: #F1F5F9; font-size: 12.5px; line-height: 1.45; background: transparent;")
             lay.addWidget(self._body)
 
         else:
             self.setStyleSheet(
                 """
                 _MessageBubble {
-                    background-color: #181A20;
-                    border: 1px solid #292D38;
+                    background-color: #131620;
+                    border: 1px solid #232838;
                     border-radius: 10px;
                 }
                 """
@@ -122,7 +124,7 @@ class _MessageBubble(QFrame):
             self._body = QLabel(text, self)
             self._body.setTextFormat(Qt.TextFormat.PlainText)
             self._body.setWordWrap(True)
-            self._body.setStyleSheet("color: #A1A6B2; font-size: 11px; background: transparent;")
+            self._body.setStyleSheet("color: #94A3B8; font-size: 11px; background: transparent;")
             lay.addWidget(self._body)
 
     def append_chunk(self, chunk: str) -> None:
@@ -159,55 +161,49 @@ class ChatPopup(QWidget):
         self._low_turn = self._low_bubble = None
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(14, 14, 14, 14)
+        outer.setContentsMargins(6, 6, 6, 6)
 
         card = QFrame(self)
         card.setObjectName("ChatCard")
 
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(28)
-        shadow.setOffset(0, 8)
-        shadow.setColor(QColor(0, 0, 0, 165))
-        card.setGraphicsEffect(shadow)
-
         card.setStyleSheet(
             """
             #ChatCard {
-                background-color: #111215;
-                border: 1px solid #2A2E38;
+                background-color: #0C0E14;
+                border: 1px solid #282E40;
                 border-radius: 16px;
             }
             QFrame#HeaderBar {
-                background-color: #16181D;
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #121622, stop:1 #161A28);
                 border-top-left-radius: 15px;
                 border-top-right-radius: 15px;
-                border-bottom: 1px solid #252932;
+                border-bottom: 1px solid #23293A;
             }
             QFrame#ComposerBox {
-                background-color: #16181D;
-                border: 1px solid #2B303B;
-                border-radius: 12px;
+                background-color: #131722;
+                border: 1px solid #283044;
+                border-radius: 13px;
             }
             QScrollArea#ChatScroll {
-                background-color: #0E0F12;
-                border: 1px solid #21252E;
-                border-radius: 12px;
+                background-color: #0A0C11;
+                border: 1px solid #1E2332;
+                border-radius: 13px;
             }
             QWidget#ChatScrollContent {
                 background-color: transparent;
             }
             QLabel {
-                color: #F3F4F6;
+                color: #F1F5F9;
                 font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
             }
             QLabel#PetTitle {
                 font-size: 14px;
-                font-weight: 600;
-                color: #F9FAFB;
+                font-weight: 700;
+                color: #F8FAFC;
             }
             QPushButton#IconBtn {
                 background-color: transparent;
-                color: #8E95A5;
+                color: #94A3B8;
                 border: 1px solid transparent;
                 border-radius: 8px;
                 padding: 5px 8px;
@@ -215,66 +211,66 @@ class ChatPopup(QWidget):
                 font-weight: 600;
             }
             QPushButton#IconBtn:hover {
-                background-color: #232732;
-                color: #F3F4F6;
+                background-color: #1F2536;
+                color: #F8FAFC;
             }
             QPushButton#VoiceBtn {
-                background-color: #1F232C;
-                color: #E5E7EB;
-                border: 1px solid #2F3543;
-                border-radius: 9px;
-                padding: 5px 12px;
+                background-color: #1A1F2E;
+                color: #E2E8F0;
+                border: 1px solid #2D354A;
+                border-radius: 12px;
+                padding: 5px 13px;
                 font-size: 11px;
                 font-weight: 600;
             }
             QPushButton#VoiceBtn:hover {
                 border-color: #6366F1;
-                background-color: rgba(99, 102, 241, 28);
+                background-color: #232844;
                 color: #FFFFFF;
             }
             QPushButton#VoiceBtnActive {
-                background-color: #10B981;
-                color: #052E16;
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #10B981, stop:1 #059669);
+                color: #022C22;
                 border: none;
-                border-radius: 9px;
-                padding: 5px 12px;
+                border-radius: 12px;
+                padding: 5px 13px;
                 font-size: 11px;
                 font-weight: 700;
             }
             QPushButton#QuickBtn {
-                background-color: #181B22;
-                color: #C7CBD6;
-                border: 1px solid #262A34;
-                border-radius: 9px;
+                background-color: #131722;
+                color: #CBD5E1;
+                border: 1px solid #23293A;
+                border-radius: 10px;
                 padding: 8px 10px;
                 text-align: left;
                 font-size: 11px;
                 font-weight: 500;
             }
             QPushButton#QuickBtn:hover {
-                background-color: #222631;
+                background-color: #1C2233;
                 border-color: #6366F1;
-                color: #F9FAFB;
+                color: #F8FAFC;
             }
             QPushButton#ScreenPill {
-                background-color: #181B22;
-                color: #9CA3AF;
-                border: 1px solid #2A2E38;
-                border-radius: 8px;
+                background-color: #131722;
+                color: #94A3B8;
+                border: 1px solid #252C3F;
+                border-radius: 10px;
                 padding: 4px 10px;
                 font-size: 11px;
                 font-weight: 500;
             }
             QPushButton#ScreenPill:checked {
-                background-color: rgba(99, 102, 241, 30);
+                background-color: #1E2440;
                 color: #C7D2FE;
                 border-color: #6366F1;
             }
             QPushButton#SendBtn {
-                background-color: #6366F1;
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366F1, stop:1 #4F46E5);
                 color: #FFFFFF;
                 border: none;
-                border-radius: 9px;
+                border-radius: 10px;
                 padding: 7px 16px;
                 font-size: 12px;
                 font-weight: 600;

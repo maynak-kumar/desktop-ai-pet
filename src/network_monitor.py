@@ -53,7 +53,7 @@ class NetworkMonitor(QObject):
 
     def __init__(
         self,
-        poll_interval_seconds: float = 15.0,
+        poll_interval_seconds: float = 30.0,
         probe_fn: Optional[Callable[[], bool]] = None,
         initial_online: Optional[bool] = None,
         parent=None,

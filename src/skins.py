@@ -11,11 +11,14 @@ def folder():
 
 
 def options():
+    bundled = [SKINS[0]] + [
+        s for s in SKINS[1:] if get_resource_path(f"assets/skins/{s}/idle.webp").is_file()
+    ]
     try:
-        return list(SKINS) + sorted("Local · "+p.name for p in folder().iterdir()
-                                    if p.is_dir() and (p/"idle.webp").is_file())
+        return bundled + sorted("Local · "+p.name for p in folder().iterdir()
+                                if p.is_dir() and (p/"idle.webp").is_file())
     except OSError:
-        return list(SKINS)
+        return bundled
 
 
 def path(skin, state):

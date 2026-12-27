@@ -6,7 +6,7 @@ from src.brain_db import BrainDB
 from src.config import AppSettings
 from src.gemini_live import GeminiLiveManager
 from src.memory_engine import MemoryEngine, extract_deterministic_facts, parse_extraction_json
-from src.voice_fallback import _pick_edge_voice
+from src.language_engine import edge_tts_voice
 
 
 class TestDeterministicAndJsonExtraction:
@@ -111,8 +111,8 @@ class TestPromptInjectionCommandsAndVoice:
             assert db.get_profile_fact("name") == "Roushan"
 
             # Auto TTS voice picks Hindi/Hinglish neural voice instead of English
-            assert _pick_edge_voice("Auto", detected_language="hinglish") == "hi-IN-SwaraNeural"
-            assert _pick_edge_voice("Auto", detected_language="hindi") == "hi-IN-SwaraNeural"
-            assert _pick_edge_voice("Auto", detected_language="english") == "en-IN-NeerjaNeural"
+            assert edge_tts_voice("hinglish") == "hi-IN-SwaraNeural"
+            assert edge_tts_voice("hindi") == "hi-IN-SwaraNeural"
+            assert edge_tts_voice("english") == "en-IN-NeerjaNeural"
         finally:
             db.close()
