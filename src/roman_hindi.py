@@ -13,8 +13,24 @@ WORDS.update({
     "बात":"baat","करना":"karna","अच्छा":"achha","अभी":"abhi","चाहिए":"chahiye","होगा":"hoga",
     "भाई":"bhai","हेलो":"hello","दोस्त":"dost","कहाँ":"kahan","कहां":"kahan","क्यों":"kyun",
     "शाम":"shaam","सुबह":"subah","पानी":"paani","बाद":"baad","साथ":"saath","आना":"aana",
-    "जाना":"jana","काम":"kaam","कृपया":"please","रुपये":"rupaye","रुपए":"rupaye","जी":"ji",
+    "जाना":"jana","काम":"kaam","कृपया":"kripya","रुपये":"rupaye","रुपए":"rupaye","जी":"ji",
     "राहुल":"Rahul","ठीक":"theek","हां":"haan","हाँ":"haan","मैंने":"maine","हमें":"humein",
+})
+WORDS.update({
+    "मौसम":"mausam","कैसा":"kaisa","बताओ":"batao","होगी":"hogi","तुम्हें":"tumhe",
+    "चालू":"chalu","बंद":"band","कर":"kar","दो":"do","करो":"karo","करना":"karna",
+    "करें":"karein","करूँ":"karun","आवाज़":"awaaz","आवाज":"awaaz","सुनाई":"sunai",
+    "मिल":"mil","दिखाओ":"dikhao","खोलो":"kholo","चल":"chal","देर":"der","सेट":"set",
+    "याद":"yaad","दिलाना":"dilana","कल":"kal","बजे":"baje","बहुत":"bahut","मेरी":"meri",
+    "कब":"kab","बाद":"baad","समय":"samay","आज":"aaj","कितना":"kitna","कितने":"kitne",
+    "इंटरनेट":"internet","स्लो":"slow","स्पीड":"speed","नेटवर्क":"network","नेट":"net",
+    "माइक":"mic","वाईफाई":"WiFi","सेटिंग्स":"settings","सेटिंग":"setting","चेक":"check",
+    "ब्लूटूथ":"Bluetooth","ऑन":"on","ऑफ":"off","ऑफ़":"off","प्लीज":"please","प्लीज़":"please",
+    "वॉल्यूम":"volume","रिमाइंडर":"reminder","स्क्रीन":"screen","अपडेट":"update",
+    "हिंदी":"Hindi","हिन्दी":"Hindi","इंग्लिश":"English","हिंग्लिश":"Hinglish",
+    "प्रॉब्लम":"problem","फिक्स":"fix","करके":"karke","चाहता":"chahta","बोलो":"bolo",
+    "क्या":"kya","बताइए":"bataiye","मेरा":"mera","सही":"sahi","रहे":"rahe","जाएगा":"jayega",
+    "केवल":"keval","मत":"mat","नहीं":"nahi","करता":"karta","सकते":"sakte","करेंगी":"karengi",
 })
 CONS = dict(zip("कखगघङचछजझञटठडढणतथदधनपफबभमयरलवशषसहड़",
                 "k kh g gh n ch chh j jh n t th d dh n t th d dh n p ph b bh m y r l v sh sh s h d".split()))

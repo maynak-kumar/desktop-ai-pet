@@ -14,6 +14,8 @@ def failure(exc):
     s = str(exc).lower()
     def has(*terms):
         return any(t in s for t in terms)
+    if has("portaudio", "audio device", "device -1", "microphone"):
+        return "device"
     if has("api key not valid", "invalid api key", "api_key_invalid", "api key expired", "401", "unauthenticated"):
         return "key"
     if has("403", "permission_denied", "permission denied", "forbidden"):
@@ -30,8 +32,6 @@ def failure(exc):
         return "network"
     if isinstance(exc, ImportError):
         return "install"
-    if has("portaudio", "audio device", "device -1", "microphone"):
-        return "device"
     return "other"
 
 
@@ -50,6 +50,10 @@ MESSAGES = {
 
 
 def explain(exc):
+    if str(exc) == "Speech was unclear. Please repeat.":
+        return str(exc)
+    if "selected microphone disconnected" in str(exc).lower():
+        return "Selected microphone disconnected. Reconnect it or choose another in Mic & Audio."
     return MESSAGES[failure(exc)]
 
 
@@ -93,6 +97,11 @@ def classify(models):
 
 _lock = threading.Lock()
 _cache = {}
+
+
+def forget_catalog(key):
+    with _lock:
+        _cache.pop(hashlib.sha256(key.encode()).digest(), None)
 
 
 def discover(key, refresh=False):

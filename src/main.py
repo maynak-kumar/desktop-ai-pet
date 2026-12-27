@@ -2,7 +2,7 @@
 import os
 import sys
 from dataclasses import replace
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Qt, Signal, QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -25,7 +25,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from src import __version__, __app_name__
 from src.brain_db import BrainDB
+from src.auto_voice import AutoVoice
 from src.config import load_settings, save_settings, get_resource_path, LANGUAGE_OPTIONS, set_windows_autostart
 from src.pet_window import PetWindow
 from src.chat_popup import ChatPopup
@@ -51,7 +53,7 @@ class SettingsDialog(QDialog):
         self._tools = tool_executor
         self.rerun_setup_requested = False
         self.quit_app_requested = False
-        self.setWindowTitle('Desktop AI Pet — Settings')
+        self.setWindowTitle(f'Desktop AI Pet v{__version__} — Settings')
         self.setWindowFlags(
             self.windowFlags()
             | Qt.WindowType.WindowStaysOnTopHint
@@ -95,7 +97,7 @@ class SettingsDialog(QDialog):
         layout = QFormLayout(general)
         layout.setContentsMargins(16, 16, 16, 14)
         layout.setSpacing(10)
-        tabs.addTab(general, 'General & Voice')
+        tabs.addTab(general, 'General && Voice')
         self.name = QLineEdit(settings.pet_name)
         self.name.setPlaceholderText('e.g., Nova, Chotu, Jarvis')
         self.key = QLineEdit(settings.api_key)
@@ -104,23 +106,24 @@ class SettingsDialog(QDialog):
         self.language = QComboBox()
         self.language.addItems(LANGUAGE_OPTIONS)
         self.language.setCurrentText(settings.language)
+        self.language.setToolTip("Auto follows each question. Hindi uses Devanagari, Hinglish uses Roman letters. A fixed reply preference does not translate your transcript.")
         self.skin = QComboBox()
         self.skin.addItems(skins.options())
         self.skin.setCurrentText(settings.skin)
         self.style = QComboBox()
         self.style.addItems(list(companion.STYLES))
         self.style.setCurrentText(settings.personality)
-        self.size = QSpinBox()
-        self.size.setRange(100, 220)
-        self.size.setSuffix(' px')
-        self.size.setValue(settings.pet_size)
+        self.pet_size_box = QSpinBox()
+        self.pet_size_box.setRange(100, 220)
+        self.pet_size_box.setSuffix(' px')
+        self.pet_size_box.setValue(settings.pet_size)
         for label, widget in [
             ('Pet Name', self.name),
             ('Gemini API Key', self.key),
             ('Reply Language', self.language),
             ('Skin', self.skin),
             ('Personality', self.style),
-            ('Pet Size', self.size),
+            ('Pet Size', self.pet_size_box),
         ]:
             layout.addRow(label, widget)
         from src.settings_controls import ShortcutButton
@@ -131,8 +134,17 @@ class SettingsDialog(QDialog):
         self.barge = QCheckBox('Allow voice interrupt / barge-in (best with headphones)')
         self.barge.setChecked(settings.barge_in_enabled)
         layout.addRow(self.barge)
-        self.fallback = QCheckBox('Prefer fallback voice mode')
+        self.fallback = QCheckBox('Low data voice • local duplex and compressed speech')
+        self.fallback.setToolTip('For slow connections. Sends a compressed clip after you finish speaking. Interrupt works locally with full duplex enabled. Edge TTS may receive reply text.')
         self.fallback.setChecked(settings.prefer_fallback_voice)
+        self.auto_data = QCheckBox('Auto voice • switch between Live and Low data')
+        self.auto_data.setToolTip('Cloudflare checks upload and download with synthetic data. Low data uses local duplex and may send reply text to Edge TTS.')
+        self.auto_data.setChecked(settings.auto_voice_data)
+        self.auto_data.toggled.connect(lambda on: self.fallback.setChecked(False) if on else None)
+        self.fallback.toggled.connect(lambda on: self.auto_data.setChecked(False) if on else None)
+        if self.auto_data.isChecked():
+            self.fallback.setChecked(False)
+        layout.addRow(self.auto_data)
         layout.addRow(self.fallback)
         self.quick_controls = QCheckBox('Enable 5 Quick Controls (Wi-Fi, Bluetooth, Brightness, Volume, YouTube)')
         self.quick_controls.setChecked(getattr(settings, 'quick_controls_enabled', True))
@@ -145,6 +157,7 @@ class SettingsDialog(QDialog):
         self.pause.setSingleStep(50)
         self.pause.setSuffix(' ms')
         self.pause.setValue(settings.voice_pause_ms)
+        self.pause.setToolTip("Gemini silence timeout. Hybrid VAD can finish clear speech up to 100 ms earlier at 400–500 ms.")
         layout.addRow('End-of-Speech Pause', self.pause)
         self._mic_allowed = not settings.privacy_locked
         self._mic_btn = QPushButton(self)
@@ -152,14 +165,14 @@ class SettingsDialog(QDialog):
 
         # Tab 2: Mic & Audio Quality
         self.audio = AudioPanel(self, settings)
-        tabs.addTab(self.audio, 'Mic & Audio')
+        tabs.addTab(self.audio, 'Mic && Audio')
 
         # Tab 3: Memory & Profile
         mem_tab = QWidget()
         mem_layout = QVBoxLayout(mem_tab)
         mem_layout.setContentsMargins(16, 16, 16, 14)
         mem_layout.setSpacing(10)
-        tabs.addTab(mem_tab, 'Memory & Profile')
+        tabs.addTab(mem_tab, 'Memory && Profile')
         self.auto_memory = QCheckBox('Enable Local AI Memory (remember preferences privately on this PC)')
         self.auto_memory.setChecked(bool(getattr(settings, 'auto_memory_enabled', True) or settings.memory_enabled))
         mem_layout.addWidget(self.auto_memory)
@@ -298,7 +311,7 @@ class SettingsDialog(QDialog):
         sc_layout.addLayout(sc_footer)
         sc_layout.addStretch(1)
 
-        note = QLabel('Mic starts OFF on launch. Left-click the pet or press your shortcut to toggle voice. Keep voice interrupt OFF when using speakers to avoid echo.')
+        note = QLabel('Mic starts OFF on launch. Left-click the pet or press your shortcut to toggle voice. During Live sessions, full duplex sends mic audio to Gemini even while the pet replies. Change this in Mic & Audio.')
         note.setObjectName('HintText')
         note.setWordWrap(True)
         layout.addRow(note)
@@ -475,7 +488,7 @@ class SettingsDialog(QDialog):
             language=self.language.currentText(),
             skin=self.skin.currentText(),
             personality=self.style.currentText(),
-            pet_size=self.size.value(),
+            pet_size=self.pet_size_box.value(),
             setup_completed=True,
             shortcut_toggle_voice=self.shortcut.value,
             shortcut_toggle_pet=self.shortcut_pet.value,
@@ -484,9 +497,9 @@ class SettingsDialog(QDialog):
             underline_drag_trigger=self.underline_trigger.currentText(),
             voice_one_turn=self.one_turn.isChecked(),
             barge_in_enabled=self.barge.isChecked(),
+            auto_voice_data=self.auto_data.isChecked(),
             prefer_fallback_voice=self.fallback.isChecked(),
             voice_pause_ms=self.pause.value(),
-            voice_controls_version=2,
             auto_memory_enabled=self.auto_memory.isChecked(),
             memory_enabled=self.auto_memory.isChecked(),
             quick_controls_enabled=self.quick_controls.isChecked(),
@@ -508,6 +521,8 @@ class DesktopPetApp(QObject):
         super().__init__()
         self.app = app
         self._settings = load_settings()
+        if self._settings.auto_voice_data:
+            self._settings.prefer_fallback_voice = False
         self._locked = self._settings.privacy_locked
         self.busy = False
         self._voice_requested = False
@@ -527,6 +542,14 @@ class DesktopPetApp(QObject):
         self.fallback = FallbackVoiceManager(self._settings, memory_engine=self.memory_engine, tool_executor=self.tool_executor)
 
         self.network = NetworkMonitor()
+        self.speed = AutoVoice()
+        self._switch_pending = False
+        self._speed_timer = QTimer(self)
+        self._speed_timer.setInterval(60000)
+        self._speed_timer.timeout.connect(lambda: self._probe_voice() if self._voice_requested else self._speed_timer.stop())
+        self.live.want_low = self._low_data
+        self.fallback.upload_rate = lambda: self.speed.upload if self._settings.auto_voice_data else 256
+        self.fallback.want_live = lambda: self._settings.auto_voice_data and not self.speed.low
         self.proactive_speaker = ProactiveSpeaker(
             self._settings,
             is_online_fn=lambda: self.network.is_online,
@@ -556,9 +579,11 @@ class DesktopPetApp(QObject):
         self._pet.right_clicked.connect(self.toggle_chat)
         self._pet.hide_requested.connect(self._pet.hide)
 
-        self.live.assistant_transcript.connect(self._chat.append_assistant_chunk)
-        self.live.user_transcript.connect(self._chat.append_user_message)
-        self.live.turn_finished.connect(self._chat.finish_assistant_stream)
+        self._chat.voice_language = self._settings.language
+        self.live.assistant_transcript.connect(self._chat.append_voice_answer)
+        self.live.user_transcript.connect(self._chat.append_voice_chunk)
+        self.live.turn_finished.connect(self._chat.finish_voice_turn)
+        self.fallback.user_transcript.connect(self._chat.show_low_transcript)
         self.live.quota_exhausted.connect(self.start_fallback)
         self.fallback.assistant_reply.connect(self.reply)
         for voice in (self.live, self.fallback):
@@ -596,7 +621,7 @@ class DesktopPetApp(QObject):
             self.menu.addAction(label, callback)
         self.tray = QSystemTrayIcon(QIcon(str(get_resource_path('assets/icon.ico'))), app)
         self.tray.setContextMenu(self.menu)
-        self.tray.setToolTip('Desktop AI Pet')
+        self.tray.setToolTip(f'Desktop AI Pet v{__version__}')
         from src.hotkeys import GlobalHotkeys
         self.hotkeys = GlobalHotkeys(app)
 
@@ -610,6 +635,8 @@ class DesktopPetApp(QObject):
     def _apply_settings(self, new_settings) -> None:
         self.live.stop_session()
         self.fallback.stop()
+        if self._settings.effective_api_key() != new_settings.effective_api_key():
+            new_settings.last_live_model = ""
         self._settings = new_settings
         save_settings(self._settings)
         if not self._is_headless_test():
@@ -624,9 +651,27 @@ class DesktopPetApp(QObject):
         )
         for client in (self.text, self.live, self.fallback):
             client.update_settings(self._settings)
+        if not self._is_headless_test():
+            self._prepare_voice()
         self._pet.set_pet_size(self._settings.pet_size)
         self._pet.set_companion(self._settings.skin, companion.level(self._settings))
+        self._chat.voice_language = self._settings.language
         self._chat.set_pet_name(self._settings.pet_name)
+
+    def _low_data(self):
+        return self.speed.low if self._settings.auto_voice_data else self._settings.prefer_fallback_voice
+
+    def _probe_voice(self):
+        if self._settings.auto_voice_data and not self._locked and not self._is_headless_test():
+            self.speed.refresh()
+
+    def _prepare_voice(self):
+        self._probe_voice()
+        if self._settings.prefer_fallback_voice or (
+                self._settings.auto_voice_data and get_resource_path("local-whisper").is_dir()):
+            self.fallback.preload()
+        if not self._settings.prefer_fallback_voice:
+            self.live.preload()
 
     def _finish_startup_reveal(self) -> None:
         self._pet.place_default_position(self._settings.pet_x, self._settings.pet_y)
@@ -643,6 +688,8 @@ class DesktopPetApp(QObject):
         self.network.start()
         self.reminder_engine.start()
         self.voice_status('Mic OFF — click pet or press shortcut')
+        if not self._is_headless_test():
+            QTimer.singleShot(100, self._prepare_voice)
 
     def _on_screen_vision_toggled(self, enabled: bool) -> None:
         if enabled and self._locked:
@@ -702,7 +749,9 @@ class DesktopPetApp(QObject):
         if self.fallback.is_active():
             self.fallback.stop(wait=True)
 
-        if self._settings.prefer_fallback_voice:
+        self._probe_voice()
+        self._speed_timer.start()
+        if self._low_data():
             self._pet.show_bubble('Explaining underlined area...')
             self.fallback.start_turn(bundle=bundle, prompt_hint=prompt, auto_explain=True)
         else:
@@ -729,6 +778,7 @@ class DesktopPetApp(QObject):
         self._settings_open = True
         self.hotkeys.clear()
         self._voice_requested = False
+        self._switch_pending = False
         self.live.stop_session(wait=True)
         self.fallback.stop()
         self._chat.hide()
@@ -790,6 +840,7 @@ class DesktopPetApp(QObject):
         self._settings_open = True
         self.hotkeys.clear()
         self._voice_requested = False
+        self._switch_pending = False
         self.live.stop_session(wait=True)
         self.fallback.stop()
         self._chat.hide()
@@ -879,10 +930,30 @@ class DesktopPetApp(QObject):
         self._pet.play_action_fx('error', 2000)
         self._chat.append_system_note(message)
 
+    def _resume_voice(self):
+        if not self._switch_pending:
+            return
+        if not self._voice_requested or self._locked or self._settings_open:
+            self._switch_pending = False
+            return
+        if self.live.is_active() or self.fallback.is_active():
+            QTimer.singleShot(30, self._resume_voice)
+            return
+        self._switch_pending = False
+        self._route_voice()
+
     def voice_state(self, state):
+        if state == 'switch':
+            if self._voice_requested and not self._locked and not self._settings_open:
+                self._switch_pending = True
+                self.voice_status('Switching voice mode…')
+                QTimer.singleShot(30, self._resume_voice)
+            return
         self._pet.set_core_state(state)
         self._chat.set_voice_active(state in ('listening', 'thinking', 'speaking'))
         if state == 'idle':
+            self._chat.finish_voice_turn()
+            self._speed_timer.stop()
             self._voice_requested = False
             self.voice_status('Mic OFF — click pet or press shortcut')
         elif state == 'listening':
@@ -890,12 +961,14 @@ class DesktopPetApp(QObject):
 
     def voice_status(self, message):
         self._pet.show_bubble(message)
-        self.tray.setToolTip(('Desktop AI Pet | ' + message)[:127])
+        self.tray.setToolTip((f'Desktop AI Pet v{__version__} | ' + message)[:127])
 
     def toggle_voice(self):
         if self._settings_open:
             return
-        if self.live.is_active() or self.fallback.is_active():
+        if self._switch_pending or self.live.is_active() or self.fallback.is_active():
+            self._switch_pending = False
+            self._speed_timer.stop()
             self._voice_requested = False
             self.live.stop_session()
             self.fallback.stop()
@@ -910,7 +983,13 @@ class DesktopPetApp(QObject):
         self._voice_requested = True
         self._pet.show()
         self.voice_status('Connecting voice...')
-        if self._settings.prefer_fallback_voice:
+        self._route_voice()
+
+    def _route_voice(self):
+        self._probe_voice()
+        self._speed_timer.start()
+        if self._low_data():
+            self.voice_status('Low data • compressed voice')
             self.start_fallback()
         else:
             self.live.start_session()
@@ -948,7 +1027,10 @@ class DesktopPetApp(QObject):
         self._pet.show_bubble('Privacy locked' if self._locked else 'Privacy unlocked')
 
     def shutdown(self):
+        self._speed_timer.stop()
         self._voice_requested = False
+        self._switch_pending = False
+        self.live.close_preload()
         self.hotkeys.close()
         self.underline_monitor.stop()
         self.direct_draw.hide()
@@ -976,6 +1058,8 @@ def main():
         except Exception:
             return 1
     app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName(__app_name__)
+    app.setApplicationVersion(__version__)
     app.setQuitOnLastWindowClosed(False)
     owner = DesktopPetApp(app)
     owner.start()

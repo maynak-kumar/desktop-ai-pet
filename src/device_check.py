@@ -46,13 +46,14 @@ def main():
             errors.append(name)
 
     def detector():
-        try:
-            from faster_whisper.vad import get_vad_model
-            import numpy as np
-            get_vad_model()(np.zeros(7680, dtype=np.float32))
-            return "Silero VAD"
-        except ImportError:
-            return "Energy VAD (lightweight, no Whisper)"
+        from src.voice_dsp import RenderReference, WebRtc, SpeechDetector
+        import numpy as np
+        ref = RenderReference()
+        ref.feed(bytes(960))
+        filtered = WebRtc(ref).process(bytes(640))
+        if len(filtered) != 640 or SpeechDetector()(np.zeros(512, np.float32)) >= .5:
+            raise RuntimeError("Audio processor self-test failed")
+        return "WebRTC APM + Silero VAD"
 
     def tempo():
         import av
@@ -61,11 +62,18 @@ def main():
 
     def input_format():
         import sounddevice as sd
-        from src.audio_quality import microphone
+        from src.audio_stream import input_formats
         from src.config import load_settings
-        sd.check_input_settings(device=microphone(load_settings()), channels=1,
-                                dtype="int16", samplerate=16000)
-        return "16000 Hz mono"
+        for device, rate, channels in input_formats(load_settings()):
+            try:
+                sd.check_input_settings(device=device, channels=channels,
+                                        dtype="int16", samplerate=rate)
+                info = sd.query_devices(device, "input")
+                host = sd.query_hostapis(info["hostapi"])["name"]
+                return f"{host} {rate} Hz x{channels} -> 16000 Hz mono"
+            except sd.PortAudioError:
+                continue
+        raise RuntimeError("Selected microphone has no supported input format")
 
     def output_format():
         import sounddevice as sd

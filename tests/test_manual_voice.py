@@ -17,14 +17,15 @@ from src.hotkeys import GlobalHotkeys, parse_shortcut
 from src import main, compat
 
 
-def test_profile_migrates_echo_safety_once(tmp_path):
+def test_profile_migrates_duplex_once(tmp_path):
     (tmp_path / 'settings.json').write_text(json.dumps({'barge_in_enabled': True, 'wake_word_enabled': True}))
     settings = load_settings(tmp_path)
-    assert not settings.barge_in_enabled and not settings.voice_one_turn
+    assert settings.barge_in_enabled and settings.full_duplex and not settings.voice_one_turn
     assert not hasattr(settings, 'wake_word_enabled')
-    settings.barge_in_enabled = True
+    settings.barge_in_enabled = settings.full_duplex = False
     save_settings(settings, tmp_path)
-    assert load_settings(tmp_path).barge_in_enabled
+    restored = load_settings(tmp_path)
+    assert not restored.barge_in_enabled and not restored.full_duplex
 
 
 def test_previous_zip_upgrades_to_continuous_once(tmp_path):
@@ -34,7 +35,7 @@ def test_previous_zip_upgrades_to_continuous_once(tmp_path):
     }))
     settings = load_settings(tmp_path)
     assert not settings.voice_one_turn and settings.live_idle_timeout_seconds == 0
-    assert settings.voice_pause_ms == 900 and settings.voice_controls_version == 2
+    assert settings.voice_pause_ms == 900 and settings.voice_controls_version == 4
     settings.voice_one_turn = True  # A later explicit choice still persists.
     save_settings(settings, tmp_path)
     assert load_settings(tmp_path).voice_one_turn
@@ -122,10 +123,16 @@ def test_settings_audio_and_fast_vad(monkeypatch):
     try:
         dialog.audio.device.setCurrentIndex(1)
         dialog.audio.mode.setCurrentText('Noisy Room')
+        assert dialog.pause.value() == 500 and dialog.audio.hybrid.isChecked()
+        dialog.audio.mode.setCurrentText('Low CPU')
+        assert not dialog.audio.hybrid.isEnabled()
+        dialog.audio.mode.setCurrentText('Noisy Room')
+        assert dialog.audio.hybrid.isEnabled()
+        dialog.audio.hybrid.setChecked(False)
         dialog.pause.setValue(800)
         settings = dialog.build_updated_settings()
-        assert settings.mic_name == 'USB microphone'
-        assert not settings.barge_in_enabled and not settings.voice_one_turn
+        assert settings.mic_name == 'USB microphone' and not settings.hybrid_vad
+        assert settings.barge_in_enabled and settings.full_duplex and not settings.voice_one_turn
         vad = compat.live_config(settings)['realtime_input_config']['automatic_activity_detection']
         assert vad['silence_duration_ms'] == 800 and vad['prefix_padding_ms'] == 200
         assert vad['start_of_speech_sensitivity'] == 'START_SENSITIVITY_LOW'
@@ -149,7 +156,7 @@ def test_live_reply_and_manual_stop_release_mic(monkeypatch, one_turn):
             if callback:
                 def capture():
                     while not self.stop.wait(.01):
-                        callback(bytes(2048), 1024, None, None)
+                        callback(bytes(640), 320, None, None)
                 self.thread = threading.Thread(target=capture)
                 self.thread.start()
             return self
@@ -177,7 +184,7 @@ def test_live_reply_and_manual_stop_release_mic(monkeypatch, one_turn):
     monkeypatch.setattr(compat, 'client_for', lambda _: client)
     monkeypatch.setattr(live, 'Stream', FakeStream)
     monkeypatch.setattr(live, 'SPEAKER_ECHO_TAIL_SECONDS', .15)
-    monkeypatch.setattr(audio_quality, 'Cleaner', lambda *a: NS(echo=None, active=False, process=lambda b: b))
+    monkeypatch.setattr(audio_quality, 'Cleaner', lambda *a: NS(echo=None, active=False, apm=True, detector=True, prob=0., raw_level=0., sensitivity=1., process=lambda b: b))
     manager = live.GeminiLiveManager(AppSettings(api_key='test', voice_one_turn=one_turn))
     async def run():
         task = asyncio.create_task(manager._live_session_main('fake-model'))
@@ -291,7 +298,7 @@ def test_live_first_underline_atomic_and_live_screen_stream(monkeypatch):
     monkeypatch.setattr(compat, 'client_for', lambda _: client)
     monkeypatch.setattr(live, 'Stream', FakeStream)
     monkeypatch.setattr(live, 'capture_live_frame', lambda _blocked='': (b'live-frame-1', bytes([20] * 256)))
-    monkeypatch.setattr(audio_quality, 'Cleaner', lambda *a: NS(echo=None, active=False, process=lambda b: b))
+    monkeypatch.setattr(audio_quality, 'Cleaner', lambda *a: NS(echo=None, active=False, apm=True, detector=True, prob=0., raw_level=0., sensitivity=1., process=lambda b: b))
 
     manager = live.GeminiLiveManager(AppSettings(api_key='test', voice_one_turn=False))
     manager.set_live_screen_enabled(True)
@@ -311,3 +318,43 @@ def test_live_first_underline_atomic_and_live_screen_stream(monkeypatch):
     turns, turn_complete = cc_calls[0]
     assert turn_complete is True and len(turns) == 1 and len(turns[0].parts) == 3
     assert any('video' in item and item['video'].data == b'live-frame-1' for item in rt_calls)
+
+
+def test_fresh_mic_defaults_and_auto_noise_tracking(tmp_path):
+    from src.audio_quality import Cleaner
+    settings = load_settings(tmp_path)
+    assert settings.audio_mode == "Auto" and settings.mic_sensitivity == 100
+    assert settings.barge_in_enabled and settings.full_duplex
+    assert not settings.prefer_fallback_voice and not settings.voice_one_turn
+    vad = compat.live_config(settings)["realtime_input_config"]["automatic_activity_detection"]
+    assert vad["silence_duration_ms"] == 500
+    c = Cleaner(settings)
+    for _ in range(30):
+        c.process(bytes(640))
+    assert c.noise < settings.mic_floor
+
+
+def test_upgrade_previous_mic_pro_and_keep_later_choices(tmp_path):
+    (tmp_path/"settings.json").write_text(json.dumps(dict(
+        voice_controls_version=2, barge_in_enabled=False, full_duplex=False,
+        prefer_fallback_voice=True, audio_mode="Low CPU", mic_name="USB",
+        mic_floor=87, voice_pause_ms=650, privacy_locked=True)))
+    upgraded = load_settings(tmp_path)
+    assert upgraded.full_duplex and upgraded.barge_in_enabled
+    assert not upgraded.prefer_fallback_voice and upgraded.audio_mode == "Auto"
+    assert upgraded.mic_name == "USB" and upgraded.mic_floor == 87
+    assert upgraded.privacy_locked and upgraded.voice_pause_ms == 500
+    app = main.QApplication.instance() or main.QApplication([])
+    dialog = main.SettingsDialog(upgraded)
+    try:
+        dialog.barge.setChecked(False)
+        dialog.audio.mode.setCurrentText("Low CPU")
+        dialog.fallback.setChecked(True)
+        dialog.pause.setValue(650)
+        save_settings(dialog.build_updated_settings(), tmp_path)
+        restored = load_settings(tmp_path)
+        assert not restored.full_duplex and not restored.barge_in_enabled
+        assert restored.prefer_fallback_voice and restored.audio_mode == "Low CPU"
+        assert restored.voice_pause_ms == 650 and restored.privacy_locked
+    finally:
+        dialog.close()

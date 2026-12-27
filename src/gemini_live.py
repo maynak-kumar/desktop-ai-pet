@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import collections
 import logging
-from src.audio_stream import Stream
+from src.audio_stream import CAPTURE_QUEUE_BLOCKS, Stream
 import queue
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -26,24 +27,21 @@ except ImportError:  # Allows running pure-Python tests without Qt installed
             pass
 
 from src.config import AppSettings, DEFAULT_LIVE_MODELS
-from src import compat
+from src import compat, speech_text
 from src.screen_overlay import CaptureBundle, capture_live_frame
-from src.voice_fallback import compute_pcm16_rms, enhance_pcm16_chunk
+from src.voice_dsp import Interruption
+from src.voice_latency import VoiceWarmup, HybridVad, PlaybackBuffer
 
 logger = logging.getLogger(__name__)
 
 MIC_SAMPLE_RATE = 16000
 SPK_SAMPLE_RATE = 24000
-MIC_CHUNK_FRAMES = 1024  # ~64 ms low-latency chunks
-SPK_CHUNK_FRAMES = 1200
+MIC_CHUNK_FRAMES = 320  # 20 ms at 16 kHz
+SPK_CHUNK_FRAMES = 480  # 20 ms at 24 kHz
 QUOTA_COOLDOWN_SECONDS = 600  # Remember exhausted Live model for 10 min before retrying
-SPEECH_ACTIVITY_RMS = 110.0
 SPEAKER_ECHO_TAIL_SECONDS = 0.25  # Short echo-tail guard after speaker finishes
 HEADPHONE_ECHO_TAIL_SECONDS = 0.08
 INITIAL_CUE_MUTE_SECONDS = 0.0    # Manual activation has no chime to clip the first syllable.
-BARGE_IN_RMS = 420.0              # Pre-AGC echo-removed RMS for speaker barge-in
-BARGE_IN_HEADPHONE_RMS = 190.0    # Pre-AGC RMS for instant headphone barge-in
-BARGE_IN_CONSECUTIVE_CHUNKS = 2   # ~128 ms sustained user speech for snappy, click-safe interrupt
 
 
 def is_quota_or_capacity_error(err_text: str) -> bool:
@@ -193,11 +191,12 @@ class GeminiTextClient:
                 detected_lang = self._memory.record_turn("user", prompt, source="text", trigger_extract=False)
                 extra_ctx = self._memory.build_prompt_context(query=prompt, include_recent_history=not recent)
 
+            language = speech_text.reply_language(prompt, settings.language, detected_lang or "hinglish")
             config_kwargs = dict(
                 system_instruction=settings.build_system_instruction(
                     extra_context=extra_ctx,
                     detected_language=detected_lang,
-                ),
+                ) + speech_text.turn_rule(language),
                 temperature=0.6,
             )
             if self._tools is not None:
@@ -293,24 +292,57 @@ class GeminiLiveManager(QObject):
         self._live_screen_enabled: bool = False
         self._live_screen_event: Optional[asyncio.Event] = None
         self._play_generation = 0
-        self._playback_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=250)
+        self._playback_queue = queue.Queue(maxsize=250)
+        self.want_low = lambda: False
+        self._switch_mode = False
+        self._warmup = VoiceWarmup()
+        self._preloading = False
+        self._server_only = set()
         self._pending_initial_bundle: Optional[CaptureBundle] = None
         self._pending_initial_prompt: str = ""
         self._latest = (None, "")
         self._speaker_active_until: float = 0.0
-        self._barge_in_hits: int = 0
         self._suppress_playback_until_turn_end: bool = False
         self._active_out_stream = None
+        self.mic_drops = 0
 
     def update_settings(self, settings: AppSettings) -> None:
         self._exhausted_models.clear()
         self._resumption_handle = None
         self._settings = settings
 
+    def preload(self):
+        """Prepare unused local processors only. No API call or device access."""
+        self._preloading = True
+        if not self._settings.prefer_fallback_voice:
+            self._warmup.prepare(self._settings)
+
+    def close_preload(self):
+        self._preloading = False
+        self._warmup.close()
+
+    def _models_for_session(self):
+        # Discovery is lazy: no ListModels round trip on a working Auto path.
+        previous = self._settings.last_live_model
+        tried = set()
+        if (self._settings.live_model == "Auto" and
+                re.fullmatch(r"gemini-[a-zA-Z0-9._-]{1,150}", previous) and
+                build_live_model_candidates("Auto", self._exhausted_models, available=[previous])):
+            tried.add(previous)
+            yield previous
+        if self._stop_event.is_set():
+            return
+        available = compat.candidates(self._settings, "live")
+        for model in build_live_model_candidates(
+                self._settings.live_model, self._exhausted_models, available=available):
+            if model not in tried:
+                yield model
+
     def _flush_live_transcripts(self) -> None:
         """Persist buffered Live user & assistant speech transcripts into MemoryEngine."""
-        user_text = "".join(self._live_user_buf).strip()
-        model_text = "".join(self._live_model_buf).strip()
+        user_text = speech_text.display(speech_text.joined(self._live_user_buf))
+        language = speech_text.reply_language(user_text, self._settings.language) if user_text else None
+        model_text = speech_text.display(speech_text.joined(self._live_model_buf), language)
         self._live_user_buf.clear()
         self._live_model_buf.clear()
         if self._memory is None:
@@ -498,7 +530,6 @@ class GeminiLiveManager(QObject):
                     abort()
                 except Exception:
                     pass
-        self._barge_in_hits = 0
         if was_speaking:
             self.interrupted.emit()
             self.state_changed.emit("listening")
@@ -509,19 +540,20 @@ class GeminiLiveManager(QObject):
         if not self._loop:
             return
         for task in asyncio.all_tasks(self._loop):
-            task.cancel()
+            # The owner waits for a pending stream reopen before closing it.
+            if task.get_name() != "MicReopen":
+                task.cancel()
 
     def _run_async_thread(self) -> None:
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
+        self._switch_mode = False
         handoff_to_fallback = False
         retried = False
         try:
-            available = compat.candidates(self._settings, "live")
-            candidates = build_live_model_candidates(
-                self._settings.live_model, self._exhausted_models, available=available
-            )
-            for model_name in candidates:
+            for model_name in self._models_for_session():
+                if self._stop_event.is_set():
+                    return
                 if getattr(self, "_resume_model", None) != model_name:
                     self._resumption_handle = None
                 self._resume_model = model_name
@@ -538,6 +570,13 @@ class GeminiLiveManager(QObject):
                         self._drain_playback()
                         if self._stop_event.is_set():
                             return
+                        detail = str(exc).replace("_", "").lower()
+                        if ("audiostreamend" in detail and model_name not in self._server_only
+                                and self._settings.hybrid_vad):
+                            self._server_only.add(model_name)
+                            self._resumption_handle = None
+                            self.status_message.emit("Using automatic VAD. Please repeat the question.")
+                            continue
                         if had_handle and ("1008" in str(exc) or "already connected" in str(exc).lower()):
                             self._resumption_handle = None
                             if not retried:
@@ -550,6 +589,9 @@ class GeminiLiveManager(QObject):
                             continue
                         if not compat.switchable(exc):
                             raise
+                        if model_name == self._settings.last_live_model:
+                            self._settings.last_live_model = ""
+                            compat.forget_catalog(self._settings.effective_api_key())
                         self._exhausted_models[model_name] = time.time()
                         self._resumption_handle = None
                         self.status_message.emit(compat.explain(exc))
@@ -575,10 +617,12 @@ class GeminiLiveManager(QObject):
             latest = self._latest
             self._latest = (None, "")
             self._pending_initial_bundle = None
+            if self._preloading and not handoff_to_fallback and not self._settings.prefer_fallback_voice:
+                self._warmup.prepare(self._settings)
             if handoff_to_fallback and not self._stop_event.is_set():
                 self.quota_exhausted.emit(*latest)
             elif not self._restarting:
-                self.state_changed.emit("idle")
+                self.state_changed.emit("switch" if self._switch_mode and not self._stop_event.is_set() else "idle")
 
     def _get_valid_resumption_handle(self) -> Optional[str]:
         now = time.time()
@@ -597,9 +641,13 @@ class GeminiLiveManager(QObject):
             self.error_occurred.emit(f"Missing dependency for Live voice: {exc.name}")
             return
 
-        from src.audio_quality import Cleaner, Echo, Speaker, Tempo
-        echo=Echo()
-        cleaner=Cleaner(self._settings,echo)
+        from src.audio_quality import Speaker, Tempo
+        self.mic_drops = 0
+        self._suppress_playback_until_turn_end = False
+        hybrid = HybridVad(self._settings)
+        if model_name in self._server_only or "duplex" in model_name:
+            hybrid.enabled = False
+        pacing = PlaybackBuffer()
         client = compat.client_for(self._settings.effective_api_key())
 
         handle = self._get_valid_resumption_handle()
@@ -622,7 +670,7 @@ class GeminiLiveManager(QObject):
         self._live_screen_event = asyncio.Event()
         if self._live_screen_enabled:
             self._live_screen_event.set()
-        mic_async_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=10)
+        mic_async_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=CAPTURE_QUEUE_BLOCKS)
         media_idle_event = asyncio.Event()
         media_idle_event.set()
         reply_done = asyncio.Event()
@@ -638,12 +686,16 @@ class GeminiLiveManager(QObject):
             model=model_name,
             config=live_config,
         ) as session:
+            if self._stop_event.is_set():
+                return
+            echo, cleaner = await self._warmup.take(self._settings)
+            if self._stop_event.is_set():
+                return
             self._session_active = True
             now_mono = time.monotonic()
             last_activity_ts[0] = now_mono
             self._speaker_active_until = now_mono + INITIAL_CUE_MUTE_SECONDS
-            self.state_changed.emit("listening")
-            self.status_message.emit(f"Listening ({model_name})")
+
 
             if self._pending_initial_bundle is not None:
                 await self._out_media_queue.put(
@@ -659,11 +711,9 @@ class GeminiLiveManager(QObject):
                 if getattr(self._settings, "audio_mode", "Auto") == "Headphones"
                 else SPEAKER_ECHO_TAIL_SECONDS
             )
-            barge_rms = (
-                BARGE_IN_HEADPHONE_RMS
-                if getattr(self._settings, "audio_mode", "Auto") == "Headphones"
-                else BARGE_IN_RMS
-            )
+            headphones = self._settings.audio_mode == "Headphones"
+            gate = Interruption(headphones)
+            duplex = self._settings.full_duplex and self._settings.audio_mode != "Low CPU"
 
             def _speaker_worker():
                 try:
@@ -674,32 +724,53 @@ class GeminiLiveManager(QObject):
                         blocksize=SPK_CHUNK_FRAMES,
                     ) as out_stream:
                         self._active_out_stream = out_stream
+                        echo.output_ms = getattr(out_stream, "latency_ms", 0)
                         generation=self._play_generation
                         tempo,renderer=Tempo(self._settings),Speaker(self._settings)
-                        fresh=True
+                        fresh = True
+                        pending = None
                         while not speaker_stop.is_set() and not self._stop_event.is_set():
                             try:
-                                block=self._playback_queue.get(timeout=.05)
+                                if pending is not None:
+                                    packet, pending = pending, None
+                                else:
+                                    try:
+                                        packet = self._playback_queue.get_nowait()
+                                    except queue.Empty:
+                                        # Re-evaluate the buffer after an underrun even
+                                        # if the next packet arrives within 50 ms.
+                                        fresh = True
+                                        packet = self._playback_queue.get(timeout=.05)
                             except queue.Empty:
-                                block=b""
-                            if generation!=self._play_generation:
-                                generation=self._play_generation
-                                tempo,renderer=Tempo(self._settings),Speaker(self._settings)
-                                fresh=True
+                                packet = (self._play_generation, b"")
+                            packet_generation, block = packet
+                            if packet_generation != self._play_generation:
+                                continue
+                            if generation != packet_generation:
+                                generation = packet_generation
+                                tempo, renderer = Tempo(self._settings), Speaker(self._settings)
+                                fresh = True
                             if fresh and block:
-                                # Small jitter buffer on first packet only.
-                                try:
-                                    block+=self._playback_queue.get(timeout=.04)
-                                except queue.Empty:
-                                    pass
-                            fresh=not block
+                                # Only hold undersized initial packets. Do not join
+                                # a packet from a new reply onto interrupted audio.
+                                wait = pacing.first_wait(len(block))
+                                if wait > 0:
+                                    try:
+                                        extra = self._playback_queue.get(timeout=wait)
+                                        if extra[0] != generation:
+                                            pending = extra
+                                            continue
+                                        block += extra[1]
+                                    except queue.Empty:
+                                        pass
+                            fresh = not block
                             rendered=tempo.push(block)
-                            for offset in range(0,len(rendered),2400):
+                            for offset in range(0,len(rendered),SPK_CHUNK_FRAMES*2):
                                 if generation!=self._play_generation or speaker_stop.is_set() or self._stop_event.is_set():
                                     break
-                                chunk=renderer.process(rendered[offset:offset+2400])
-                                self._speaker_active_until=time.monotonic()+.05+echo_tail
-                                if cleaner.echo:
+                                chunk=renderer.process(rendered[offset:offset+SPK_CHUNK_FRAMES*2])
+                                self._speaker_active_until=time.monotonic()+.02+echo_tail+echo.output_ms/1000
+                                if cleaner.echo and cleaner.apm:
                                     echo.feed(chunk)
                                 try:
                                     out_stream.write(chunk)
@@ -718,10 +789,11 @@ class GeminiLiveManager(QObject):
             def enqueue_mic(chunk):
                 if mic_async_queue.full():
                     mic_async_queue.get_nowait()
+                    self.mic_drops += 1
                 mic_async_queue.put_nowait(chunk)
 
             def _mic_callback(indata, frames, time_info, status):
-                if not self._stop_event.is_set():
+                if not self._stop_event.is_set() and not speaker_stop.is_set():
                     try:
                         loop.call_soon_threadsafe(enqueue_mic,bytes(indata))
                     except RuntimeError:
@@ -737,57 +809,87 @@ class GeminiLiveManager(QObject):
             )
 
             async def _send_mic_loop():
-                from collections import deque
-                lead=deque(maxlen=5)
+                async def send(data):
+                    if not self._stop_event.is_set():
+                        await session.send_realtime_input(
+                            audio=types.Blob(data=data, mime_type="audio/pcm;rate=16000")
+                        )
+
+                previous_drops = 0
                 while not self._stop_event.is_set():
                     if speaker_stop.is_set():
                         raise RuntimeError("Audio device failed")
                     await media_idle_event.wait()
                     try:
-                        chunk = await asyncio.wait_for(mic_async_queue.get(), timeout=2.5)
+                        # Keep the queue read in the sender task. wait_for can
+                        # consume an external cancellation as a packet arrives.
+                        async with asyncio.timeout(2.5):
+                            chunk = await mic_async_queue.get()
                     except asyncio.TimeoutError:
                         if not self._stop_event.is_set() and media_idle_event.is_set():
-                            recovery = asyncio.create_task(asyncio.to_thread(mic_stream.recover))
+                            recovery = asyncio.create_task(asyncio.to_thread(mic_stream.recover), name="MicReopen")
                             try:
                                 await asyncio.shield(recovery)
                             except asyncio.CancelledError:
                                 await recovery
                                 raise
-                            lead.clear()
+                            gate.reset()
+                            hybrid.reset()
+                            echo.clear()
+                            echo.input_ms = getattr(mic_stream, "latency_ms", 0)
                         continue
                     if not media_idle_event.is_set():
                         continue
-                    if self.is_mic_muted_for_echo():
-                        if not self._settings.barge_in_enabled:
-                            # Keep VAD time moving without sending speaker leakage or
-                            # teaching the noise estimator that the pet's voice is noise.
-                            await session.send_realtime_input(
-                                audio=types.Blob(data=bytes(len(chunk)), mime_type="audio/pcm;rate=16000")
-                            )
+                    drops = self.mic_drops + getattr(mic_stream, "dropped", 0) + getattr(mic_stream, "overflows", 0)
+                    if drops != previous_drops:
+                        previous_drops = drops
+                        gate.reset()
+                        hybrid.reset()
+                    playing = self.is_mic_muted_for_echo()
+                    if playing:
+                        hybrid.reset()
+                    if playing and not self._settings.barge_in_enabled:
+                        await send(bytes(len(chunk)))
+                        continue
+                    enhanced = cleaner.process(chunk)
+                    if playing:
+                        # Speaker interruption is safe only with functioning AEC + VAD.
+                        if not headphones and (not cleaner.apm or not cleaner.detector):
+                            gate.reset()
+                            await send(bytes(len(chunk)))
                             continue
-                    enhanced=cleaner.process(chunk)
-                    if self.is_mic_muted_for_echo():
-                        lead.append(enhanced)
-                        pre_gain_rms = float(getattr(cleaner, "raw_level", 0.0) or 0.0)
-                        if pre_gain_rms <= 0.0:
-                            pre_gain_rms = compute_pcm16_rms(chunk)
-                        if pre_gain_rms >= barge_rms and (cleaner.active or pre_gain_rms >= barge_rms * 1.25):
-                            self._barge_in_hits+=1
-                        else:
-                            self._barge_in_hits=0
-                        if self._barge_in_hits<BARGE_IN_CONSECUTIVE_CHUNKS:
+                        lead = gate.push(enhanced, cleaner)
+                        if duplex:
+                            # Each cleaned packet reaches Gemini exactly once. Server VAD
+                            # and the local gate can both interrupt speaker playback.
+                            await send(enhanced)
+                            if cleaner.active:
+                                last_activity_ts[0] = time.monotonic()
+                        if lead is None:
+                            if not duplex:
+                                await send(bytes(len(chunk)))
                             continue
+                        completed = reply_done.is_set()
+                        reply_done.clear()
                         self.interrupt_speech()
-                        enhanced=b"".join(lead)
-                        lead.clear()
-                    else:
-                        lead.clear()
-                        self._barge_in_hits=0
-                    if cleaner.active:
+                        if completed:
+                            self._suppress_playback_until_turn_end = False
+                        echo.clear()
                         last_activity_ts[0] = time.monotonic()
-                    await session.send_realtime_input(
-                        audio=types.Blob(data=enhanced, mime_type="audio/pcm;rate=16000")
-                    )
+                        if not duplex:
+                            for part in lead:
+                                await send(part)
+                    else:
+                        gate.reset()
+                        if cleaner.active:
+                            last_activity_ts[0] = time.monotonic()
+                        await send(enhanced)
+                        if (not self._stop_event.is_set() and media_idle_event.is_set()
+                                and not self.is_mic_muted_for_echo()
+                                and hybrid.push(cleaner, len(chunk) // 2)):
+                            # One separate end marker after the last audio packet.
+                            # Silence and ambiguous speech still use server VAD.
+                            await hybrid.finish(session)
 
             async def _send_media_loop():
                 while not self._stop_event.is_set():
@@ -800,6 +902,8 @@ class GeminiLiveManager(QObject):
                     if kind == "bundle" and isinstance(bundle, CaptureBundle):
                         last_activity_ts[0] = time.monotonic()
                         media_idle_event.clear()
+                        hybrid.reset()
+                        gate.reset()
                         try:
                             if self._stop_event.is_set():
                                 return
@@ -935,9 +1039,25 @@ class GeminiLiveManager(QObject):
                         if getattr(sc, "interrupted", False):
                             self._suppress_playback_until_turn_end = False
                             self._drain_playback()
+                            hybrid.reset()
+                            pacing.end_turn()
+                            echo.clear()
+                            gate.reset()
+                            reply_done.clear()
+                            if self._active_out_stream is not None:
+                                try:
+                                    self._active_out_stream.abort()
+                                except Exception:
+                                    logger.debug("Output already closed", exc_info=True)
+                            self._flush_live_transcripts()
                             self.interrupted.emit()
                             self.turn_finished.emit()
                             self.state_changed.emit("listening")
+                            # Some events also carry the beginning of the new question.
+                            next_input = getattr(sc, "input_transcription", None)
+                            if next_input and getattr(next_input, "text", None):
+                                self._live_user_buf.append(next_input.text)
+                                self.user_transcript.emit(next_input.text)
                             continue
 
                         in_tr = getattr(sc, "input_transcription", None)
@@ -953,45 +1073,72 @@ class GeminiLiveManager(QObject):
                                 self.assistant_transcript.emit(out_tr.text)
 
                         model_turn = getattr(sc, "model_turn", None)
-                        if model_turn and getattr(model_turn, "parts", None):
-                            if self._suppress_playback_until_turn_end:
-                                continue
+                        if (model_turn and getattr(model_turn, "parts", None)
+                                and not self._suppress_playback_until_turn_end):
                             for part in model_turn.parts:
                                 inline = getattr(part, "inline_data", None)
                                 if inline and getattr(inline, "data", None):
+                                    audio = inline.data
+                                    if len(audio) <= 4 and not any(audio):
+                                        continue
+                                    hybrid.reset()
+                                    self._settings.last_live_model = model_name
+                                    pacing.observe(time.monotonic(), len(audio))
                                     self.state_changed.emit("speaking")
-                                    est_dur = len(inline.data) / float(SPK_SAMPLE_RATE * 2)
+                                    est_dur = len(audio) / float(SPK_SAMPLE_RATE * 2)
                                     self._speaker_active_until = max(
                                         self._speaker_active_until,
                                         time.monotonic() + est_dur + echo_tail,
                                     )
-                                    try:
-                                        self._playback_queue.put_nowait(inline.data)
-                                    except queue.Full:
-                                        while self._playback_queue.full() and not speaker_stop.is_set() and not self._stop_event.is_set():
-                                            await asyncio.sleep(.01)
-                                        if not speaker_stop.is_set() and not self._stop_event.is_set():
-                                            self._playback_queue.put_nowait(inline.data)
+                                    generation = self._play_generation
+                                    while (self._playback_queue.full() and not speaker_stop.is_set()
+                                           and not self._stop_event.is_set() and generation == self._play_generation):
+                                        await asyncio.sleep(.005)
+                                    if (generation == self._play_generation and not speaker_stop.is_set()
+                                            and not self._stop_event.is_set()):
+                                        self._playback_queue.put_nowait((generation, audio))
 
                         if getattr(sc, "turn_complete", False):
+                            pacing.end_turn()
+                            hybrid.reset()
                             self._suppress_playback_until_turn_end = False
                             self._flush_live_transcripts()
                             self.reply_completed.emit()
                             self.turn_finished.emit()
                             reply_done.set()
-                            if not self._settings.voice_one_turn:
-                                self.state_changed.emit("listening")
 
-            async def _finish_single_turn():
-                await reply_done.wait()
-                # turn_complete arrives before the local speaker has drained.
-                while self.is_mic_muted_for_echo() and not self._stop_event.is_set():
-                    await asyncio.sleep(.05)
-                self.status_message.emit("Jawab poora — mic OFF")
+            async def _after_playback():
+                # Server completion can precede local playback by several seconds.
+                # Don't invite the user to speak while the mic is still guarded.
+                while not self._stop_event.is_set():
+                    await reply_done.wait()
+                    if self.is_mic_muted_for_echo():
+                        await asyncio.sleep(.02)
+                        continue
+                    reply_done.clear()
+                    if self._settings.voice_one_turn:
+                        self.status_message.emit("Jawab poora — mic OFF")
+                        return
+                    if self.want_low() and not self._live_screen_enabled and not cleaner.active:
+                        self._switch_mode = True
+                        return
+                    self.state_changed.emit("listening")
 
             speaker_thread.start()
             try:
                 with mic_stream:
+                    if self._stop_event.is_set():
+                        return
+                    echo.input_ms = getattr(mic_stream, "latency_ms", 0)
+                    self.state_changed.emit("listening")
+                    engine = getattr(cleaner, "description", "Mic ON")
+                    if self._settings.barge_in_enabled and not headphones and not (cleaner.apm and cleaner.detector):
+                        engine += " • speaker interrupt unavailable"
+                    elif self._settings.barge_in_enabled and duplex:
+                        engine += " • full duplex"
+                    if hybrid.enabled and cleaner.detector is not None:
+                        engine += " • Hybrid VAD"
+                    self.status_message.emit(f"Listening • {engine}")
                     tasks = [
                         asyncio.create_task(_send_mic_loop()),
                         asyncio.create_task(_send_media_loop()),
@@ -999,18 +1146,25 @@ class GeminiLiveManager(QObject):
                         asyncio.create_task(_receive_loop()),
                         asyncio.create_task(_idle_quota_guard()),
                     ]
-                    if self._settings.voice_one_turn:
-                        tasks.append(asyncio.create_task(_finish_single_turn()))
-                    done, pending = await asyncio.wait(
-                        tasks, return_when=asyncio.FIRST_COMPLETED
-                    )
-                    for p in pending:
-                        p.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
-                    for d in done:
-                        exc = d.exception()
-                        if exc and not isinstance(exc, asyncio.CancelledError):
-                            raise exc
+                    tasks.append(asyncio.create_task(_after_playback()))
+                    try:
+                        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                        for task in done:
+                            if not task.cancelled():
+                                task.result()
+                    finally:
+                        speaker_stop.set()
+                        for task in tasks:
+                            if not task.done() and not task.cancelling():
+                                task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
             finally:
                 speaker_stop.set()
+                if self.mic_drops:
+                    logger.warning("Dropped %d late mic packets", self.mic_drops)
                 speaker_thread.join(timeout=1.0)
+                # Never join a stopped or disconnected turn to the next session.
+                if self._live_user_buf or self._live_model_buf:
+                    self._live_user_buf.clear()
+                    self._live_model_buf.clear()
+                    self.turn_finished.emit()

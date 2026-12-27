@@ -1,99 +1,99 @@
-name: Build & Release Windows DesktopPetAI Setup (.exe)
-
+name: DesktopPetAI Windows release
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
+  push:
+    tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-windows-installer:
-    runs-on: windows-latest
-    timeout-minutes: 20
-
+  build:
+    runs-on: ubuntu-24.04
+    container: python:3.11-slim-trixie
+    timeout-minutes: 35
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: "pip"
-
-      - name: Install dependencies & PyInstaller
+      - uses: actions/checkout@v4
+      - name: Check release tag
+        if: startsWith(github.ref, 'refs/tags/')
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pyinstaller pytest
+          python -c 'import os, src; assert os.environ["GITHUB_REF_NAME"] == "v" + src.__version__'
+          test -f "RELEASE-NOTES-$GITHUB_REF_NAME.md"
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y curl gcc-mingw-w64-x86-64-posix nsis
+          python -m pip install uv
+      - name: Build Windows x64 setup
+        run: python build/windows.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: setup-candidate
+          path: |
+            dist/*.exe
+            dist/*.sha256
+          compression-level: 0
+          if-no-files-found: error
 
-      - name: Run full unit & integrity test suite
+  windows:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: setup-candidate
+          path: dist
+      - name: Verify checksum, install and test the actual EXE
+        shell: pwsh
+        run: |
+          $version = python -c 'import src; print(src.__version__)'
+          $setup = (Resolve-Path "dist\DesktopPetAI-v$version-Setup-x64.exe").Path
+          $hash = (Get-Content "$setup.sha256" -Raw).Split(' ')[0]
+          if ((Get-FileHash $setup).Hash -ne $hash) { throw 'Checksum mismatch' }
+          $install = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw 'Install failed' }
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\DesktopPetAI'
+          $exe = Join-Path $dir 'DesktopPetAI.exe'
+          foreach ($file in @($setup, $exe)) {
+            if ((Get-Item $file).VersionInfo.ProductVersion -ne $version) { throw "Wrong version on $file" }
+          }
+          $check = Start-Process -FilePath $exe -ArgumentList '--smoke-test' -PassThru
+          if (!$check.WaitForExit(120000)) { throw 'Launch timeout' }
+          if ($check.ExitCode -ne 0) {
+            Get-Content "$dir\smoke-error.txt" -ErrorAction Continue
+            throw "Launch failed with exit code $($check.ExitCode)"
+          }
+          $u = Start-Process -FilePath "$dir\Uninstall.exe" -ArgumentList '/S' -Wait -PassThru
+          if ($u.ExitCode -ne 0 -or (Test-Path $exe)) { throw 'Uninstall failed' }
+      - name: Run full test suite
+        run: |
+          python -m pip install -r build/windows.lock pytest
+          python -m pytest -q tests
+
+  release:
+    needs: windows
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: setup-candidate
+          path: dist
+      - name: Create draft GitHub Release
         env:
-          QT_QPA_PLATFORM: offscreen
-        run: python -m pytest -v
-
-      - name: Build all-in-one PyInstaller bundle
+          GH_TOKEN: ${{ github.token }}
         run: |
-          pyinstaller --noconfirm --clean --onedir --windowed `
-            --name DesktopPetAI `
-            --add-data "assets;assets" `
-            --icon=assets/icon.ico `
-            --paths "." `
-            --hidden-import=google.genai `
-            --hidden-import=PySide6.QtNetwork `
-            --hidden-import=mss.windows `
-            --hidden-import=sounddevice `
-            --hidden-import=edge_tts `
-            --hidden-import=sqlite3 `
-            --hidden-import=pycaw `
-            --hidden-import=comtypes `
-            --hidden-import=screen_brightness_control `
-            --hidden-import=onnxruntime `
-            --collect-all=av `
-            --collect-all=rapidocr `
-            --collect-all=onnxruntime `
-            --exclude-module=PySide6.QtWebEngineCore `
-            --exclude-module=PySide6.QtWebEngineWidgets `
-            --exclude-module=PySide6.QtWebEngineQuick `
-            --exclude-module=PySide6.Qt3DCore `
-            --exclude-module=PySide6.Qt3DRender `
-            --exclude-module=PySide6.QtQml `
-            --exclude-module=PySide6.QtQuick `
-            --exclude-module=PySide6.QtQuickWidgets `
-            --exclude-module=PySide6.QtDesigner `
-            --exclude-module=PySide6.QtPdf `
-            --exclude-module=PySide6.QtMultimedia `
-            --exclude-module=PySide6.QtSql `
-            --exclude-module=PySide6.QtCharts `
-            --exclude-module=tkinter `
-            --exclude-module=matplotlib `
-            --exclude-module=pytest `
-            --exclude-module=IPython `
-            src/main.py
-
-      - name: Compile all-in-one Windows Setup Installer (Inno Setup)
-        run: |
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            choco install innosetup -y --no-progress
-          }
-          & $iscc "build\installer.iss"
-          if (-not (Test-Path "dist\DesktopPetAI-Setup.exe")) {
-            throw "DesktopPetAI-Setup.exe was not generated!"
-          }
-
-      - name: Upload DesktopPetAI-Setup.exe artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: DesktopPetAI-Windows-Installer
-          path: dist/DesktopPetAI-Setup.exe
-
-      - name: Publish GitHub Release (on version tag push)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/DesktopPetAI-Setup.exe
-          generate_release_notes: true
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
+            --title "Desktop AI Pet $GITHUB_REF_NAME" \
+            --notes-file "RELEASE-NOTES-$GITHUB_REF_NAME.md" dist/*.exe dist/*.sha256

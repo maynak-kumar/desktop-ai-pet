@@ -1,21 +1,22 @@
-VOICE UPDATE VALIDATION
+WINDOWS AUDIO CHECKLIST
 
-92 automated tests passed on Windows / Python 3.14.5 with existing installed dependencies.
-No physical microphone, speaker playback or real cloud calls were used.
-Tests cover audio filtering, echo subtraction, limiter, pitch-preserving speed,
-settings roundtrip/migration, shortcut parsing/native message dispatch (mocked registration),
-manual activation, privacy lock, stale fallback suppression, optional single-reply cleanup,
-continuous Live/fallback conversations, manual stop and migration from the previous ZIP.
-Existing chat-only, compatibility, privacy, memory and UI tests also passed.
+1. Run Setup-and-Check.bat in a fresh folder. Tests must pass. Run Windows-Diagnostics.bat with your intended input and output devices connected.
+2. Open Mic & Audio. Test Auto using the laptop mic, then a headset or USB device. Calibrate with normal room noise and no speech. Record the same sentence. Check the report, original and cleaned audio, and save.
+3. Try "Kal subah saat baje mujhe yaad dilana" at normal and soft levels. Repeat with a fan and keyboard. Watch for cut-off words or unexpected replies.
+4. In continuous fallback mode leave the mic idle for 16 or 30 seconds before speaking. A short question should reach its end. One-turn mode has a separate 8-second waiting timeout.
+5. Check that voice interrupt and full duplex are on by default. Ask the pet to count slowly and say "Ruko, ab English mein bolo." Check it stops, hears the first word and plays the next answer. Switch full duplex off, save and reopen the app. Check the saved choice persists.
+6. Play the same reply without speaking and check for self-interruption. Test speaker volume and Bluetooth separately. Switch to headphones if the room is too reflective.
+7. Disconnect the chosen USB input. The app should retry or show a clear device error. Reconnect it or select another input explicitly. Restart the app if the Windows host device list has not refreshed.
+8. Check Ctrl+Shift+V, privacy lock, Settings and Quit. Confirm that the mic is released. Re-check the mic after switching the Bluetooth profile.
 
-The first pytest attempt hit Python 3.14 sandbox temporary-directory ACL errors.
-The final run used work/run_checks.py to supply workspace temp folders, with test assertions unchanged.
-The distributed setup script retains the original Python 3.11 target; a fresh 3.11 dependency
-installation could not be verified here. Run Setup-and-Check.bat on the target PC.
+9. Launch the app and confirm startup does not request an audio stream. After preload, start voice twice. Use Check-Voice-Delay.bat to compare at least three uninterrupted questions per setting. Compare Hybrid VAD on and off with a natural pause in the middle of the same sentence.
+10. Listen for gaps with both a stable connection and irregular packet arrivals. Interrupt a reply and check for stale syllables. Verify the next question still works.
 
-Not verified: real key presses across foreground apps, physical mic quality, real acoustic echo,
-Hindi/Hinglish recognition accuracy, API-key access/quota, network latency or TTS service availability.
-No numerical quality score is claimed.
+The local sample panel stays on device. Live voice and fallback Q&A use cloud services.
 
-Live VAD configuration checked against the official Gemini Live API capabilities guide:
-https://aistudio.google.com/docs/live-api/capabilities#configure-automatic-vad
+Language checks on Windows
+Set Reply Language to Auto and open chat. Try these three questions consecutively in one Live session, then in manual Low data. Verify one You message per question. Verify numbers and names.
+- आज कौन सा दिन है?
+- Please tell me the time.
+- Kal meri meeting ke liye reminder kaise set karun?
+Check switching while the pet is speaking. Repeat with the optional model absent. Verify local preview text never appears as an extra question or an assistant answer. Check a Hindi voice pack if Windows cannot read Hindi. A short pause may need a longer End-of-Speech Pause in Settings.

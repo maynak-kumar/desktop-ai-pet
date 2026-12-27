@@ -2,7 +2,7 @@
 from dataclasses import replace
 from threading import Event, Thread
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import (QWidget,QFormLayout,QLabel,QComboBox,QSpinBox,QPushButton,
+from PySide6.QtWidgets import (QWidget,QCheckBox,QFormLayout,QLabel,QComboBox,QSpinBox,QPushButton,
     QHBoxLayout,QVBoxLayout,QScrollArea)
 from src.settings_controls import DropDown, Choice
 from src import audio_quality as aq
@@ -52,18 +52,43 @@ class AudioPanel(QScrollArea):
         self.speed=preset("Speaking speed",80,125,s.voice_speed,
             {85:"Slow • 85%",100:"Normal • 100% (recommended)",115:"Fast • 115%"})
         self.volume=preset("Pet volume",10,150,s.voice_volume,{100:"Normal • 100% (recommended)"})
+        self.duplex = QCheckBox("Full duplex • Live streams to Gemini, Low data listens locally")
+        self.duplex.setChecked(s.full_duplex and s.barge_in_enabled)
+        self.duplex.setEnabled(dlg.barge.isChecked())
+        def sync_duplex():
+            allowed = dlg.barge.isChecked() and self.mode.currentText() != "Low CPU"
+            # A temporary profile switch must not forget an opt-in.
+            # Explicitly disabling interrupt still clears duplex for privacy.
+            if not dlg.barge.isChecked():
+                self.duplex.setChecked(False)
+            self.duplex.setEnabled(allowed)
+        dlg.barge.toggled.connect(sync_duplex)
+        self.mode.currentTextChanged.connect(sync_duplex)
+        sync_duplex()
+        form.addRow(self.duplex)
+        self.hybrid = QCheckBox("Hybrid VAD • finish clear speech sooner in Gemini Live")
+        self.hybrid.setChecked(s.hybrid_vad)
+        self.hybrid.setToolTip("Uses Silero with Gemini automatic speech detection. Turn off if replies start too soon.")
+        self.hybrid.setEnabled(self.mode.currentText() != "Low CPU")
+        self.mode.currentTextChanged.connect(lambda mode: self.hybrid.setEnabled(mode != "Low CPU"))
+        form.addRow(self.hybrid)
         self.floor=s.mic_floor
         self.floor_label=QLabel()
         form.addRow("Noise floor",self.floor_label)
         self.device.currentIndexChanged.connect(self.reset_floor)
         self.update_floor()
-        help_text = QLabel("Choose your input device and room. Lower sensitivity for background noise. EQ changes the tone of replies. Calibrate in silence to measure room noise.")
+        help_text = QLabel("Auto adapts to room noise as you speak. Calibration is optional. Full duplex needs voice interrupt and a profile other than Low CPU.")
         help_text.setWordWrap(True)
         help_text.setObjectName("HintText")
         col.addWidget(help_text)
-        self.status=QLabel("Use Auto first. Noisy Room filters more. Headphones skips echo subtraction. Low CPU uses energy detection.")
+        self.status=QLabel("Auto uses WebRTC and Silero. Low CPU uses basic filtering. Record a sample to check the active engine.")
         self.status.setWordWrap(True)
         col.addWidget(self.status)
+        self.engine = QLabel()
+        self.engine.setWordWrap(True)
+        self.engine.hide()
+        self.engine.setObjectName("HintText")
+        col.addWidget(self.engine)
         self.buttons=[]
         self.raw=self.clean=b""
         self.token=None
@@ -79,7 +104,7 @@ class AudioPanel(QScrollArea):
         self.stop_btn=QPushButton("Stop test")
         self.stop_btn.clicked.connect(self.cancel)
         col.addWidget(self.stop_btn)
-        note=QLabel("Samples stay in memory until you close Settings. Playback compares mic input at 16 kHz. Voice EQ and speed apply to spoken replies. Save Changes to keep your settings.")
+        note=QLabel("Samples stay on this device and are cleared when Settings closes. Save Changes to keep your preferences.")
         note.setWordWrap(True)
         col.addWidget(note)
         col.addStretch()
@@ -89,6 +114,8 @@ class AudioPanel(QScrollArea):
 
     def reset_floor(self):
         self.floor=55
+        self.engine.clear()
+        self.engine.hide()
         self.raw=self.clean=b""
         self.update_floor()
         self.controls()
@@ -97,7 +124,8 @@ class AudioPanel(QScrollArea):
         self.floor_label.setText(f"{self.floor} RMS • adaptive")
 
     def values(self):
-        return dict(mic_name=self.device.currentData() or "",mic_floor=int(self.floor),
+        return dict(hybrid_vad=self.hybrid.isChecked(), full_duplex=self.duplex.isChecked() and self.dlg.barge.isChecked(),
+            mic_name=self.device.currentData() or "",mic_floor=int(self.floor),
             audio_mode=self.mode.currentText(),mic_sensitivity=self.sensitivity.value(),
             voice_speed=self.speed.value(),voice_volume=self.volume.value(),speaker_eq=self.eq.currentText())
 
@@ -132,7 +160,7 @@ class AudioPanel(QScrollArea):
         value=None
         try:
             import sounddevice as sd
-            options=dict(samplerate=16000,channels=1,dtype="int16",blocksize=800)
+            options=dict(samplerate=16000,channels=1,dtype="int16",blocksize=320)
             if token.is_set():
                 raise RuntimeError("Test stopped")
             if key in ("raw","clean"):
@@ -145,16 +173,30 @@ class AudioPanel(QScrollArea):
             else:
                 frames=[]
                 with Stream(sd.RawInputStream, settings=settings, **options) as stream:
-                    for _ in range(40 if key=="floor" else 80):
+                    for _ in range(100 if key=="floor" else 200):
                         if token.is_set():
                             break
-                        frames.append(bytes(stream.read(800)[0]))
+                        frames.append(bytes(stream.read(320)[0]))
                 if not token.is_set():
                     if key=="floor":
                         value=aq.calibrate(frames)
                     else:
                         c=aq.Cleaner(settings)
-                        value=b"".join(frames),b"".join(c.process(x) for x in frames)
+                        processed = []
+                        speech = False
+                        for frame in frames:
+                            if token.is_set():
+                                break
+                            processed.append(c.process(frame))
+                            speech |= c.active
+                        raw = b"".join(frames)
+                        peak = max(abs(aq.samples(raw)), default=0)
+                        hint = "Speech detected" if speech else "No speech • check microphone and sensitivity"
+                        if peak >= 32760:
+                            hint = "Input clipping • lower the Windows mic level"
+                        summary = (f"{c.description} • {stream.rate} Hz × {stream.channels} → 16 kHz mono"
+                                   f" • {hint} • Overflows {stream.overflows}")
+                        value = raw, b"".join(processed), summary
         except Exception as exc:
             key,value="error",str(exc)
         try:
@@ -176,7 +218,9 @@ class AudioPanel(QScrollArea):
             self.update_floor()
             self.status.setText("Calibrated. Record a sample to compare.")
         elif key=="record":
-            self.raw,self.clean=value
+            self.raw,self.clean,summary=value
+            self.engine.setText(summary)
+            self.engine.show()
             self.status.setText("Compare original and cleaned audio. Record again after changing the mic settings.")
         else:
             self.status.setText(value if key=="error" else "Playback complete.")

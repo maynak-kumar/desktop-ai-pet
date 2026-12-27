@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 APP_DIR_NAME = "DesktopPetAI"
+VOICE_CONTROLS_VERSION = 4
 
 DEFAULT_LIVE_MODELS = [
     "gemini-2.5-flash-native-audio-preview-12-2025",
@@ -51,6 +52,7 @@ class AppSettings:
     api_key: str = ""
     pet_name: str = "Chotu"
     live_model: str = "Auto"
+    last_live_model: str = ""
     text_model: str = "Auto"
     voice_name: str = "Kore"
     audio_mode: str = "Auto"
@@ -70,6 +72,7 @@ class AppSettings:
     session_memory_minutes: int = 10
     live_idle_timeout_seconds: int = 0
     prefer_fallback_voice: bool = False
+    auto_voice_data: bool = True
     include_screen_default: bool = False
     screen_mode: str = "Balanced"
     review_before_sharing: bool = False
@@ -100,10 +103,12 @@ class AppSettings:
     daily_notes: list = field(default_factory=list)
     tasks: list = field(default_factory=list)
     recap: str = ""
-    barge_in_enabled: bool = False
+    barge_in_enabled: bool = True
+    full_duplex: bool = True
     voice_one_turn: bool = False
-    voice_pause_ms: int = 650
-    voice_controls_version: int = 2
+    voice_pause_ms: int = 500
+    hybrid_vad: bool = True
+    voice_controls_version: int = VOICE_CONTROLS_VERSION
     shortcut_privacy_lock: str = "Ctrl+Shift+P"
     shortcut_toggle_pet: str = "Ctrl+Shift+H"
     shortcut_toggle_voice: str = "Ctrl+Shift+V"
@@ -201,13 +206,24 @@ def load_settings(custom_dir: Optional[Path] = None) -> AppSettings:
         raw = json.loads(path.read_text(encoding="utf-8"))
         valid_fields = set(AppSettings.__dataclass_fields__.keys())
         filtered = {k: v for k, v in raw.items() if k in valid_fields}
-        # Upgrade old profiles once to the manual, speaker-safe voice defaults.
-        if raw.get('voice_controls_version') not in (1, 2):
-            filtered.update(barge_in_enabled=False, voice_one_turn=True,
-                            voice_pause_ms=650, voice_controls_version=1)
-        if raw.get('voice_controls_version') != 2:
-            filtered.update(voice_one_turn=False, live_idle_timeout_seconds=0,
-                            voice_controls_version=2)
+        # Upgrade the old defaults once. Normal settings saves and shutdown
+        # persist the version, so later manual changes (including OFF) stick.
+        defaults = AppSettings()
+        version = raw.get("voice_controls_version", 0)
+        if type(version) is not int:
+            version = 0
+        if version < 2:
+            filtered.update(voice_one_turn=False, live_idle_timeout_seconds=0)
+        if version < 3:
+            filtered.update(barge_in_enabled=defaults.barge_in_enabled,
+                            full_duplex=defaults.full_duplex,
+                            prefer_fallback_voice=False)
+            if filtered.get("audio_mode") == "Low CPU":
+                filtered["audio_mode"] = defaults.audio_mode
+        if version < VOICE_CONTROLS_VERSION:
+            if filtered.get("voice_pause_ms") == 800 or (version < 3 and filtered.get("voice_pause_ms") == 650):
+                filtered["voice_pause_ms"] = defaults.voice_pause_ms
+            filtered["voice_controls_version"] = VOICE_CONTROLS_VERSION
         if not isinstance(filtered.get("memory_notes", ""), str):
             filtered["memory_notes"] = ""
         filtered["memory_enabled"] = filtered.get("memory_enabled") is True
@@ -218,7 +234,6 @@ def load_settings(custom_dir: Optional[Path] = None) -> AppSettings:
             filtered["blocked_apps"] = DEFAULT_BLOCK
         filtered["auto_redact"] = filtered.get("auto_redact") is not False
         filtered["privacy_locked"] = filtered.get("privacy_locked", False) is not False
-        defaults = AppSettings()
         for key in list(filtered):
             if type(filtered[key]) is not type(getattr(defaults,key)):
                 del filtered[key]
@@ -229,6 +244,7 @@ def load_settings(custom_dir: Optional[Path] = None) -> AppSettings:
             for key, dates in filtered.get("study_hours",{}).items()
             if key in map(str,range(24)) and isinstance(dates,list)
         }
+
         return AppSettings(**filtered)
     except Exception:
         return AppSettings()
@@ -277,11 +293,13 @@ def set_windows_autostart(enabled: bool) -> bool:
             winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE
         ) as key:
             if enabled:
-                if getattr(sys, "frozen", False):
+                if getattr(sys, "frozen", False) or Path(sys.executable).name.lower() == "desktoppetai.exe":
                     cmd = f'"{sys.executable}"'
                 else:
-                    entry = Path(__file__).resolve().with_name("main.py")
-                    cmd = f'"{sys.executable}" "{entry}"'
+                    entry = Path(__file__).resolve().parents[1] / "start_pet.py"
+                    pythonw = Path(sys.executable).with_name("pythonw.exe")
+                    interpreter = pythonw if pythonw.is_file() else sys.executable
+                    cmd = f'"{interpreter}" "{entry}"'
                 winreg.SetValueEx(key, APP_DIR_NAME, 0, winreg.REG_SZ, cmd)
             else:
                 try:

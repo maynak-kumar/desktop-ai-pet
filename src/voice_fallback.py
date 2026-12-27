@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
+from collections import deque
+import queue
+from src.voice_dsp import RenderReference, Interruption
 import io
 import logging
 from src.audio_stream import Stream
@@ -33,21 +37,15 @@ except ImportError:  # Allows running pure-Python tests without Qt installed
             pass
 
 from src.config import AppSettings
-from src import compat
+from src import compat, speech_text
 from src.screen_overlay import CaptureBundle, capture_live_frame, _next_capture_id
 
 logger = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16000
-BLOCK_FRAMES = 800  # 50 ms blocks
-SPEECH_RMS_THRESHOLD = 110.0
-MIN_ADAPTIVE_RMS = 75.0
-MAX_ADAPTIVE_RMS = 520.0
+BLOCK_FRAMES = 320  # 20 ms
 MAX_RECORD_SECONDS = 14.0
 WAIT_SPEECH_TIMEOUT = 8.0
-BARGE_IN_RMS = 420.0
-BARGE_IN_HEADPHONE_RMS = 190.0
-BARGE_IN_CONSECUTIVE_BLOCKS = 2  # ~100 ms sustained user speech cuts off TTS
 
 
 def compute_pcm16_rms(pcm_bytes: bytes) -> float:
@@ -113,6 +111,29 @@ def pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = SAMPLE_RATE) -> byte
     return buf.getvalue()
 
 
+def voice_upload(wav_bytes, kbps=320):
+    """Encode mono speech in RAM. Keep WAV if conversion fails or adds bytes."""
+    try:
+        import av
+        target = io.BytesIO()
+        with av.open(io.BytesIO(wav_bytes), format="wav") as source:
+            with av.open(target, "w", format="mp3") as output:
+                stream = output.add_stream("libmp3lame", rate=16000)
+                stream.layout = "mono"
+                stream.bit_rate = 16000 if kbps <= 160 else 24000 if kbps < 300 else 32000
+                for frame in source.decode(audio=0):
+                    for packet in stream.encode(frame):
+                        output.mux(packet)
+                for packet in stream.encode(None):
+                    output.mux(packet)
+        compressed = target.getvalue()
+        if 0 < len(compressed) < len(wav_bytes):
+            return compressed, "audio/mp3"
+    except Exception:
+        logging.getLogger(__name__).warning("Speech compression unavailable. Using WAV.")
+    return wav_bytes, "audio/wav"
+
+
 def strip_markdown_for_speech(text: str) -> str:
     """Clean Markdown symbols so TTS reads naturally without saying 'asterisk' or 'backtick'."""
     cleaned = re.sub(r"```.*?```", " code snippet ", text, flags=re.DOTALL)
@@ -133,6 +154,7 @@ class FallbackVoiceManager(QObject):
     """Quota-proof voice pipeline: records user speech, asks Gemini Flash (audio+screen), speaks via Edge-TTS/SAPI5."""
 
     state_changed = Signal(str)  # "idle" | "listening" | "thinking" | "speaking"
+    user_transcript = Signal(str, str)  # stable turn ID, current transcript
     assistant_reply = Signal(str)
     interrupted = Signal()
     status_message = Signal(str)
@@ -141,14 +163,20 @@ class FallbackVoiceManager(QObject):
     def __init__(self, settings: AppSettings, parent=None, memory_engine=None, tool_executor=None):
         super().__init__(parent)
         self._settings = settings
+        self.transcript_sink = self.user_transcript.emit
+        self.reply_lang = None
         self._memory = memory_engine
         self._tools = tool_executor
         self._stop_event = threading.Event()
+        self.want_live = lambda: False
+        self.upload_rate = lambda: 256
         self._thread: Optional[threading.Thread] = None
         self._active = False
         self._speaking = False
         self._live_screen_enabled = False
         self._interrupted_event = threading.Event()
+        self._handover = None
+        self.hybrid_reply = None
         self._tts_proc: Optional[subprocess.Popen] = None
 
     def update_settings(self, settings: AppSettings) -> None:
@@ -174,14 +202,31 @@ class FallbackVoiceManager(QObject):
             self.status_message.emit("Please wait for the current voice turn to finish.")
             return
         self._stop_event.clear()
+        self._interrupted_event.clear()
+        self.auto_compress = self._settings.auto_voice_data and not self.want_live()
         self._active = True
+        self._switch_mode = False
         self._thread = threading.Thread(
-            target=self._run_turn,
+            target=(self._run_hybrid if self._settings.full_duplex and self._settings.barge_in_enabled
+                    and self._settings.audio_mode != "Low CPU" else self._run_turn),
             args=(bundle, prompt_hint, auto_explain),
             name="FallbackVoiceThread",
             daemon=True,
         )
         self._thread.start()
+
+    def _run_hybrid(self, bundle, hint, explain):
+        try:
+            from src.hybrid_voice import run
+            run(self, bundle, hint, explain)
+        except Exception as exc:
+            if not self._stop_event.is_set():
+                logger.exception("Hybrid voice failed")
+                self.error_occurred.emit(compat.explain(exc))
+        finally:
+            self.hybrid_reply = None
+            self._speaking = self._active = False
+            self.state_changed.emit("switch" if self._switch_mode and not self._stop_event.is_set() else "idle")
 
     def is_speaking(self) -> bool:
         return self._active and self._speaking
@@ -198,6 +243,9 @@ class FallbackVoiceManager(QObject):
 
     def stop(self, wait: bool = False) -> None:
         self._stop_event.set()
+        current = self.hybrid_reply
+        if current is not None:
+            current.cancel()
         self._interrupted_event.clear()
         self._stop_tts_playback()
         self._speaking = False
@@ -214,53 +262,83 @@ class FallbackVoiceManager(QObject):
             except Exception:
                 pass
 
+    @staticmethod
+    def preload():
+        def prepare():
+            try:
+                from src.local_speech import local_text
+                local_text(None)
+                import src.audio_quality
+                import av
+                from google.genai import types
+            except Exception:
+                logger.warning("Low data voice will retry loading on demand")
+        threading.Thread(target=prepare, name="LowDataWarmup", daemon=False).start()
+
     def _record_utterance_pcm(self) -> Optional[bytes]:
         import sounddevice as sd
 
-        chunks: list[bytes] = []
-        heard_speech = False
-        start_ts = time.monotonic()
-        last_speech_ts = start_ts
+        from src.audio_quality import Cleaner
+        from src.local_speech import Preview
 
-        from src.audio_quality import Cleaner,end_pause
-        cleaner=Cleaner(self._settings)
-        with Stream(sd.RawInputStream,
-            settings=self._settings,
-            samplerate=SAMPLE_RATE,
-            channels=1,
-            dtype="int16",
-            blocksize=BLOCK_FRAMES,
-        ) as stream:
-            # Keep pre-roll, including the first syllable after the shortcut.
-            start_ts = time.monotonic()
-            last_speech_ts = start_ts
-
+        # A barge-in hands over the open device, Silero state and initial syllables.
+        # No close/reopen gap between switching off TTS and recording the question.
+        pending, self._handover = self._handover, None
+        with ExitStack() as stack:
+            preview = Preview(self)
+            self.transcript_id = preview.turn
+            stack.callback(preview.finish)
+            if pending:
+                owner, stream, captured, cleaner, chunks = pending
+                stack.enter_context(owner)
+                speech_start = time.monotonic()
+            else:
+                captured = None
+                chunks = []
+                speech_start = None
+                cleaner = Cleaner(self._settings)
+                if self._stop_event.is_set():
+                    return None
+                stream = stack.enter_context(Stream(
+                    sd.RawInputStream, settings=self._settings, samplerate=SAMPLE_RATE,
+                    channels=1, dtype="int16", blocksize=BLOCK_FRAMES))
+            if self._stop_event.is_set():
+                return None
+            self.state_changed.emit("listening")
+            self.status_message.emit("Listening • " + cleaner.description)
+            opened = last_speech = time.monotonic()
+            pre = deque(maxlen=SAMPLE_RATE // (2 * BLOCK_FRAMES))
+            pause = max(.4, min(1.5, self._settings.voice_pause_ms / 1000))
             while not self._stop_event.is_set():
-                data, _overflow = stream.read(BLOCK_FRAMES)
-                raw = cleaner.process(bytes(data))
+                if captured is None:
+                    data, _overflow = stream.read(BLOCK_FRAMES)
+                else:
+                    try:
+                        data = captured.get(timeout=.1)
+                    except queue.Empty:
+                        if time.monotonic() - last_speech > 2.5:
+                            raise RuntimeError("Microphone stopped during interruption")
+                        continue
+                block = cleaner.process(bytes(data))
                 now = time.monotonic()
                 if cleaner.active:
-                    heard_speech = True
-                    last_speech_ts = now
-
-                if heard_speech:
-                    chunks.append(raw)
-                    pause = max(.4, min(1.5, self._settings.voice_pause_ms / 1000))
-                    if (now - last_speech_ts) >= pause:
-                        break
-                    if (now - start_ts) >= MAX_RECORD_SECONDS:
-                        break
-                else:
-                    # Keep a pre-roll buffer (last 10 blocks ~500ms) so first syllables are never clipped
-                    chunks.append(raw)
-                    if len(chunks) > 10:
-                        chunks.pop(0)
-                    if self._settings.voice_one_turn and (now - start_ts) >= WAIT_SPEECH_TIMEOUT:
+                    if speech_start is None:
+                        speech_start = now
+                        chunks.extend(pre)
+                    last_speech = now
+                if speech_start is None:
+                    pre.append(block)
+                    if self._settings.voice_one_turn and now - opened >= WAIT_SPEECH_TIMEOUT:
                         return None
-
-        if not heard_speech or not chunks or self._stop_event.is_set():
+                    continue
+                chunks.append(block)
+                if cleaner.active:
+                    preview.sample(chunks)
+                if now - last_speech >= pause or now - speech_start >= MAX_RECORD_SECONDS:
+                    break
+        if not chunks or self._stop_event.is_set():
             return None
-        return normalize_pcm16(b"".join(chunks),max_gain=2.)
+        return normalize_pcm16(b"".join(chunks), max_gain=2.)
 
     def _record_utterance_wav(self) -> Optional[bytes]:
         pcm = self._record_utterance_pcm()
@@ -274,38 +352,57 @@ class FallbackVoiceManager(QObject):
     ) -> str:
         from google.genai import types
 
+        from uuid import uuid4
         settings = self._settings
-        parts = []
-        if wav_bytes:
-            parts.append(types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"))
+        turn = getattr(self, "transcript_id", None) or uuid4().hex
+        self.transcript_id = None
+        self.reply_lang = None
+        transcript = getattr(self, "transcript", "")
+        self.transcript = ""
+        previous = ""
+        def update(value):
+            nonlocal previous
+            if self._stop_event.is_set():
+                raise InterruptedError()
+            if value and value != previous:
+                self.transcript_sink(turn, value)
+                previous = value
 
-        if bundle is not None:
-            parts.append(types.Part.from_bytes(data=bundle.full_jpeg, mime_type="image/jpeg"))
-            if bundle.crop_jpeg:
-                parts.append(types.Part.from_bytes(data=bundle.crop_jpeg, mime_type="image/jpeg"))
-            crop_note = (
-                " Image 1 is the full screen with a glowing cyan underline; Image 2 is a 2x zoomed close-up of the underlined area."
-                if bundle.crop_jpeg else ""
-            )
-            if wav_bytes:
-                text_prompt = f"[Approved screen #{bundle.capture_id}.{crop_note}] Look at the approved screen image and answer the voice question. {prompt_hint}"
-            else:
-                text_prompt = f"[Approved screen #{bundle.capture_id}.{crop_note}] {prompt_hint or 'Explain what is underlined clearly and concisely in 1-3 short spoken sentences.'}"
-            parts.append(types.Part.from_text(text=text_prompt))
-        else:
-            lang_rule = (
-                "Reply in the EXACT same language the user just spoke (if they spoke English -> reply 100% in English with no Hindi words; if Hindi -> Hindi; if Hinglish -> Hinglish)."
-                if (settings.language or "Auto").strip().lower() == "auto"
-                else f"Reply in {settings.language}."
-            )
-            parts.append(
-                types.Part.from_text(
-                    text=f"Understand this Hindi/Hinglish/English voice message, including Indian accents and mixed English terms. Ignore noise. Give a direct useful answer in 1-3 short sentences. {lang_rule} If words are unclear, ask briefly; do not guess."
-                )
-            )
+        published = False
+        def publish(delta):
+            nonlocal published
+            published = True
+            self.publish(delta)
 
         with compat.client_for(settings.effective_api_key()) as client:
+            if self._stop_event.is_set():
+                raise InterruptedError()
+            if wav_bytes and not transcript:
+                compressed = settings.prefer_fallback_voice or getattr(self, "auto_compress", False)
+                audio, mime = (voice_upload(wav_bytes, self.upload_rate()) if compressed
+                               else (wav_bytes, "audio/wav"))
+                transcript = speech_text.transcribe(client, settings, audio, mime, update,
+                                                    self._stop_event.is_set)
+            parts = []
+            if transcript:
+                transcript = speech_text.display(transcript.strip())
+                update(transcript)
+                default = self._memory.effective_language() if self._memory is not None else "hinglish"
+                self.reply_lang = speech_text.reply_language(transcript, settings.language, default)
+                if self._memory is not None:
+                    self._memory.record_turn("user", transcript, source="fallback", trigger_extract=False)
+                parts.append(types.Part.from_text(text=transcript))
+            if bundle is not None:
+                parts.append(types.Part.from_bytes(data=bundle.full_jpeg, mime_type="image/jpeg"))
+                if bundle.crop_jpeg:
+                    parts.append(types.Part.from_bytes(data=bundle.crop_jpeg, mime_type="image/jpeg"))
+                note = "Image 2 is a zoomed crop." if bundle.crop_jpeg else ""
+                prompt = prompt_hint or ("Answer the question about this image." if transcript else
+                                         "Explain what is underlined clearly in 1-3 sentences.")
+                parts.append(types.Part.from_text(text=f"[Approved screen #{bundle.capture_id}. {note}] {prompt}"))
+
             def request(model):
+                nonlocal published
                 if self._stop_event.is_set():
                     raise RuntimeError("Cancelled")
                 extra_ctx = ""
@@ -317,7 +414,7 @@ class FallbackVoiceManager(QObject):
                     system_instruction=settings.build_system_instruction(
                         extra_context=extra_ctx,
                         detected_language=detected_lang,
-                    ),
+                    ) + (speech_text.turn_rule(self.reply_lang) if self.reply_lang else ""),
                     temperature=0.6,
                 )
                 if self._tools is not None:
@@ -325,31 +422,36 @@ class FallbackVoiceManager(QObject):
                 gen_cfg = types.GenerateContentConfig(**cfg_kwargs)
                 turn_contents = [types.Content(role="user", parts=parts)]
                 for _round in range(4):
-                    response = client.models.generate_content(
-                        model=model, contents=turn_contents, config=gen_cfg
-                    )
-                    fcs = getattr(response, "function_calls", None) or []
+                    if self._stop_event.is_set():
+                        raise InterruptedError()
+                    kwargs = dict(model=model, contents=turn_contents, config=gen_cfg)
+                    if hasattr(self, "publish"):
+                        from src.hybrid_voice import streamed_response
+                        answer, fcs, content = streamed_response(client, kwargs, publish, self._stop_event.is_set)
+                    else:
+                        response = client.models.generate_content(**kwargs)
+                        fcs = getattr(response, "function_calls", None) or []
+                        answer = "" if fcs else (response.text or "").strip()
+                        content = types.Content(role="model", parts=[
+                            types.Part.from_function_call(name=fc.name, args=dict(fc.args or {}))
+                            for fc in fcs])
                     if not fcs or self._tools is None:
-                        return (response.text or "").strip()
-                    turn_contents.append(
-                        types.Content(
-                            role="model",
-                            parts=[
-                                types.Part.from_function_call(name=fc.name, args=dict(fc.args or {}))
-                                for fc in fcs
-                            ],
-                        )
-                    )
+                        return answer
+                    if self._stop_event.is_set():
+                        raise InterruptedError()
+                    published = True
+                    turn_contents.append(content)
                     resp_parts = [
                         types.Part.from_function_response(
                             name=fc.name,
                             response=self._tools.execute(fc.name, dict(fc.args or {})),
                         )
-                        for fc in fcs
+                        for fc in fcs if not self._stop_event.is_set()
                     ]
                     turn_contents.append(types.Content(role="user", parts=resp_parts))
-                return (response.text or "").strip()
-            return compat.run_text(settings, request, stopped=self._stop_event.is_set)
+                return answer
+            reply = compat.run_text(settings, request, started=lambda: published, stopped=self._stop_event.is_set)
+            return speech_text.display(reply, self.reply_lang)
 
     def _speak_text(self, text: str) -> None:
         spoken = strip_markdown_for_speech(text)
@@ -372,7 +474,7 @@ class FallbackVoiceManager(QObject):
             return False
 
         from src.language_engine import detect_language
-        reply_lang = detect_language(
+        reply_lang = self.reply_lang or detect_language(
             text,
             default=self._memory.effective_language() if self._memory is not None else "hinglish",
         )
@@ -407,62 +509,80 @@ class FallbackVoiceManager(QObject):
 
     def _render_voice(self,source):
         import sounddevice as sd
-        import queue
-        from contextlib import ExitStack
-        from src.audio_quality import Cleaner,Echo,Speaker,Tempo,decode
-        tempo,renderer=Tempo(self._settings),Speaker(self._settings)
-        data=tempo.push(decode(source))+tempo.push()
+        from src.audio_quality import Cleaner, Speaker, Tempo, decode
+        tempo, renderer = Tempo(self._settings), Speaker(self._settings)
+        data = tempo.push(decode(source)) + tempo.push()
         if not data:
             return False
         if self._stop_event.is_set() or self._interrupted_event.is_set():
             return True
-        echo=Echo()
-        captured=queue.Queue(maxsize=5)
-        def listen(raw,*_):
-            try:
-                captured.put_nowait(bytes(raw))
-            except queue.Full:
-                pass
-        with ExitStack() as stack:
-            if self._settings.barge_in_enabled:
+        echo = getattr(self, "shared_echo", None) or RenderReference()
+        captured = queue.Queue(maxsize=15)
+        headphones = self._settings.audio_mode == "Headphones"
+        gate = Interruption(headphones)
+        cleaner = None
+
+        def listen(raw, *_):
+            if captured.full():
                 try:
-                    cleaner=Cleaner(self._settings,echo)
-                    stack.enter_context(Stream(sd.RawInputStream, settings=self._settings,
-                        samplerate=16000,channels=1,dtype="int16",blocksize=800,callback=listen))
+                    captured.get_nowait()
+                except queue.Empty:
+                    pass
+            captured.put_nowait(bytes(raw))
+
+        with ExitStack() as mic_owner, Stream(
+                sd.RawOutputStream, playback=True, samplerate=24000, channels=1,
+                dtype="int16", blocksize=480) as output:
+            echo.output_ms = output.latency_ms
+            if not hasattr(self, "shared_echo") and self._settings.barge_in_enabled and not self._stop_event.is_set():
+                try:
+                    candidate = Cleaner(self._settings, echo)
+                    if headphones or (candidate.apm and candidate.detector):
+                        stream = mic_owner.enter_context(Stream(
+                            sd.RawInputStream, settings=self._settings, samplerate=16000,
+                            channels=1, dtype="int16", blocksize=BLOCK_FRAMES, callback=listen))
+                        echo.input_ms = stream.latency_ms
+                        cleaner = candidate
+                    else:
+                        self.status_message.emit("Speaker interruption unavailable • check audio setup")
                 except Exception as exc:
-                    logger.warning("Barge-in unavailable: %s",exc)
-            output=stack.enter_context(Stream(sd.RawOutputStream, playback=True,samplerate=24000,channels=1,
-                dtype="int16",blocksize=1200))
-            barge_rms = (
-                BARGE_IN_HEADPHONE_RMS
-                if getattr(self._settings, "audio_mode", "Auto") == "Headphones"
-                else BARGE_IN_RMS
-            )
-            hits=0
-            for pos in range(0,len(data),2400):
+                    logger.warning("Barge-in unavailable: %s", exc)
+            for pos in range(0, len(data), 960):
                 if self._stop_event.is_set() or self._interrupted_event.is_set():
                     output.abort()
                     break
-                chunk=renderer.process(data[pos:pos+2400])
-                echo.feed(chunk)
+                chunk = renderer.process(data[pos:pos+960])
+                if hasattr(self, "shared_echo") or (cleaner and cleaner.echo):
+                    echo.feed(chunk)
                 output.write(chunk)
-                while not captured.empty():
-                    raw_mic = captured.get_nowait()
-                    clean=cleaner.process(raw_mic)
-                    pre_rms = float(getattr(cleaner, "raw_level", 0.0) or 0.0) or compute_pcm16_rms(raw_mic)
-                    hits=hits+1 if pre_rms>=barge_rms and (cleaner.active or pre_rms>=barge_rms*1.25) else 0
-                    if hits>=BARGE_IN_CONSECUTIVE_BLOCKS:
-                        self.interrupt_speech()
+                while cleaner and not captured.empty():
+                    block = cleaner.process(captured.get_nowait())
+                    if not headphones and not (cleaner.apm and cleaner.detector):
+                        cleaner = None
+                        mic_owner.close()
                         break
+                    lead = gate.push(block, cleaner)
+                    if lead and self.interrupt_speech():
+                        echo.clear()
+                        output.abort()
+                        self._handover = (mic_owner.pop_all(), stream, captured, cleaner, lead)
+                        return True
         return True
 
     def _try_windows_sapi5(self, text: str) -> bool:
         if sys.platform!="win32":
             return False
-        # Render in memory first, so offline voices use the same playback controls.
+        # Only a fixed culture code enters the script. Speech stays on stdin.
+        from src.language_engine import detect_language, map_settings_language
+        chosen = map_settings_language(self._settings.language) or self.reply_lang or detect_language(text)
+        culture = "en" if chosen == "english" else "hi"
         script=(
             "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Speech; "
             "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            f"$language='{culture}'; "
+            "$voice=$s.GetInstalledVoices() | Where-Object { $_.Enabled -and "
+            "$_.VoiceInfo.Culture.TwoLetterISOLanguageName -eq $language } | Select-Object -First 1; "
+            "if ($voice) { $s.SelectVoice($voice.VoiceInfo.Name) } else { exit 1 }; "
             "$m=New-Object System.IO.MemoryStream; $s.SetOutputToWaveStream($m); "
             "$s.Speak([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd()))) ; "
             "$s.Dispose(); $b=$m.ToArray(); [Console]::OpenStandardOutput().Write($b,0,$b.Length)"
@@ -498,8 +618,6 @@ class FallbackVoiceManager(QObject):
                     direct_explain = False
                     was_direct_explain = True
                 else:
-                    self.state_changed.emit("listening")
-                    self.status_message.emit("Listening...")
                     if "_record_utterance_wav" in self.__dict__:
                         wav_bytes = self._record_utterance_wav()
                     else:
@@ -539,6 +657,11 @@ class FallbackVoiceManager(QObject):
                 self.status_message.emit("Explaining underlined area..." if cur_bundle is not None and not wav_bytes and not pcm_bytes else "Thinking (Gemini Flash)...")
                 if wav_bytes is None and pcm_bytes is not None:
                     wav_bytes = pcm16_to_wav_bytes(pcm_bytes, SAMPLE_RATE)
+                    if self.upload_rate() < 300:
+                        from src.local_speech import final_text
+                        self.transcript = final_text(pcm_bytes, self._stop_event.is_set)
+                if self._stop_event.is_set():
+                    return
                 reply = self._ask_gemini_flash_audio(wav_bytes, cur_bundle, cur_hint)
                 if self._stop_event.is_set():
                     return
@@ -556,13 +679,19 @@ class FallbackVoiceManager(QObject):
                     cur_bundle = None
                     cur_hint = ""
                     continue
-                if (self._settings.voice_one_turn and not was_direct_explain) or self._stop_event.wait(.55):
+                if (self._settings.voice_one_turn and not was_direct_explain) or self._stop_event.wait(.08 if self._settings.audio_mode == "Headphones" else .25):
+                    return
+                if getattr(self, "auto_compress", False) and self.want_live() and not self._live_screen_enabled:
+                    self._switch_mode = True
                     return
                 cur_bundle, cur_hint = None, ""
         except Exception as exc:
             if not self._stop_event.is_set():
                 self.error_occurred.emit(compat.explain(exc))
         finally:
+            if self._handover is not None:
+                self._handover[0].close()
+                self._handover = None
             self._speaking = False
             self._active = False
-            self.state_changed.emit("idle")
+            self.state_changed.emit("switch" if getattr(self, "_switch_mode", False) and not self._stop_event.is_set() else "idle")

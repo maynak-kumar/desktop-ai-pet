@@ -63,6 +63,8 @@ def test_onboarding_wizard_steps_and_settings():
 
         wiz._go_next()
         assert wiz._stack.currentIndex() == 2
+        assert wiz.barge_check.isChecked() and wiz.duplex_check.isChecked()
+        assert wiz.build_updated_settings().full_duplex
         wiz.one_turn_check.setChecked(True)
 
         wiz._go_next()

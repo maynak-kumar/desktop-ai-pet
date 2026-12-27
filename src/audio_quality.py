@@ -3,6 +3,7 @@ import logging
 import threading
 import numpy as np
 from scipy import signal
+from src.voice_dsp import SpeechDetector, WebRtc, RenderReference
 
 log = logging.getLogger(__name__)
 MODES = ("Auto", "Quiet Room", "Noisy Room", "Headphones", "Low CPU")
@@ -73,7 +74,7 @@ class Cleaner:
         self.noise=float(np.clip(getattr(settings,"mic_floor",55),8,2000))
         self.gain=1.
         self.prob=0.
-        self.history=np.zeros(7680,np.float32)
+        self.apm=None
         self.sos=signal.butter(2,125 if self.mode=="Noisy Room" else 85,
                                btype="highpass",fs=16000,output="sos")
         self.state=np.zeros((len(self.sos),2))
@@ -84,30 +85,48 @@ class Cleaner:
         self.raw_level=0.
         self.hang=0
         self.onset=0
-        if self.mode!="Low CPU":
+        if self.mode != "Low CPU":
             try:
-                from faster_whisper.vad import get_vad_model
-                self.detector=get_vad_model()
+                self.detector = SpeechDetector()
             except Exception as exc:
-                log.warning("Neural VAD unavailable, using energy detection: %s",exc)
+                log.warning("Silero unavailable, using energy detection: %s", exc)
+            try:
+                ref = self.echo if isinstance(self.echo, RenderReference) else None
+                self.apm = WebRtc(ref)
+            except Exception as exc:
+                log.warning("WebRTC unavailable, using built-in filtering: %s", exc)
 
-    def process(self,data):
-        x=samples(data)
-        if not len(x):
+    @property
+    def description(self):
+        vad = "Silero VAD" if self.detector else "Energy VAD"
+        dsp = "WebRTC" if self.apm else "Basic filters"
+        if self.apm and self.apm.reference is not None:
+            dsp += " + AEC"
+        warning = " (fallback)" if self.mode != "Low CPU" and not (self.detector and self.apm) else ""
+        return f"{dsp} • {vad}{warning}"
+
+    def process(self, data):
+        if not data:
             return b""
-        if self.echo:
-            x=self.echo.remove(x)
-        x,self.state=signal.sosfilt(self.sos,x,zi=self.state)
+        if self.apm is not None:
+            try:
+                data = self.apm.process(data)
+            except Exception as exc:
+                log.warning("WebRTC error, switching to basic filters: %s", exc)
+                self.apm = None
+        x = samples(data)
+        if isinstance(self.echo, Echo):
+            x = self.echo.remove(x)
+        if self.apm is None:
+            x,self.state=signal.sosfilt(self.sos,x,zi=self.state)
         level=rms(x)
         self.raw_level=level
         ratio={"Noisy Room":2.8,"Quiet Room":1.45,"Headphones":1.5}.get(self.mode,2.)
         threshold=max(65,self.noise*ratio)/self.sensitivity
         self.prob=0.
         if self.detector is not None:
-            self.history=np.concatenate((self.history,x.astype(np.float32)))[-7680:]
             try:
-                probs=self.detector(self.history/32768.)
-                self.prob=float(np.max(probs[-2:]))
+                self.prob=self.detector(x)
             except Exception as exc:
                 self.detector=None
                 log.warning("Switching to energy detection: %s",exc)
@@ -115,13 +134,13 @@ class Cleaner:
         if self.detector is None:
             speech=level>threshold
         # Reject isolated impacts while retaining the start in capture pre-roll.
-        self.onset = min(3,self.onset+1) if speech else 0
+        self.onset = min(3200,self.onset+len(x)) if speech else 0
         if self.hang==0 and (self.detector is None or self.mode=="Noisy Room"):
-            speech = self.onset>=2
+            speech = self.onset>=1280
         if speech:
-            self.hang=3
+            self.hang=2240
         else:
-            self.hang=max(0,self.hang-1)
+            self.hang=max(0,self.hang-len(x))
         self.active=speech or self.hang>0
         if not self.active:
             # Track steady ambient level slowly. Never learn a loud burst as the floor.
@@ -136,6 +155,16 @@ class Cleaner:
                     self.noise += rate*(min(typical,self.noise*2+35)-self.noise)
             else:
                 self.noise=.93*self.noise+.07*min(level,self.noise*2+35)
+        if self.apm is not None:
+            # WebRTC already handles noise and gain. Apply only user trim, a
+            # gentle idle gate and a peak ceiling. Do not stack another AGC.
+            quiet = not self.active and not self.onset and level < max(65, self.noise * ratio)
+            idle_gain = {"Noisy Room": .12, "Quiet Room": .26}.get(self.mode, .22)
+            target = self.sensitivity * (idle_gain if quiet else 1.)
+            new = target if target > self.gain else self.gain + .5 * (target - self.gain)
+            x *= np.linspace(self.gain, new, len(x))
+            self.gain = new
+            return pcm(x * min(1., 29200/max(1., float(np.max(np.abs(x))))))
         if self.mode not in ("Quiet Room","Low CPU","Headphones"):
             fft=np.fft.rfft(x)
             mag=np.abs(fft)

@@ -12,3 +12,10 @@ learned_commands.json
 benchmark-*.json
 .DS_Store
 Thumbs.db
+
+local-whisper/
+.env
+*.db
+*.db-wal
+*.db-shm
+*.log

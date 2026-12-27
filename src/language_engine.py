@@ -34,24 +34,38 @@ _STRONG_HINGLISH_WORDS = {
     "namaste", "shukriya", "dhanyawad", "zaroor", "bilkul", "sirf", "bahut", "bohot",
     "thoda", "zyada", "jyada", "waqt", "samay", "kaam", "paisa", "paani", "khana",
 }
-_COMMON_ENGLISH_EXCLUSIONS = {
-    "you", "the", "and", "for", "are", "not", "all", "one", "two", "can", "get", "set",
-    "run", "see", "say", "use", "way", "day", "new", "now", "old", "own", "too", "big",
-    "top", "hot", "but", "out", "off", "end", "put", "let", "cut", "bit", "lot", "box",
-    "job", "pay", "tax", "law", "war", "art", "arm", "leg", "ear", "eye", "red", "bed",
-    "cup", "hat", "pen", "key", "map", "net", "web", "app", "tab", "win", "fix", "bug",
-    "tag", "tip", "try", "ask", "add", "age", "air", "act", "aim", "aid", "man", "bus",
-    "bar", "car", "mat", "log", "son", "sun", "par", "per", "office", "message", "messages",
-    "whatsapp", "youtube", "google", "chrome", "laptop", "computer", "meeting", "project",
-    "assignment", "download", "call", "email", "mail", "file", "code", "phone", "class",
-    "college", "time", "report", "please", "rahul",
-}
-_ROMAN_HINDI_EXTRA = {
-    w.lower()
-    for w in ROMAN_HINDI_WORDS.values()
-    if w.isascii() and w.isalpha() and len(w) >= 3 and w.lower() not in _COMMON_ENGLISH_EXCLUSIONS
-}
-HINGLISH_VOCAB = _STRONG_HINGLISH_WORDS | _ROMAN_HINDI_EXTRA
+# Transliteration spellings also include English loanwords. They are not
+# evidence of Hindi in an English sentence.
+HINGLISH_VOCAB = (_STRONG_HINGLISH_WORDS | {
+    "naam","baat","aur","saath","dilana","dijiye","batana","karein","karun",
+    "mujhse","kr","kisi","kis","bhejo","chala","badhao","ghatao",
+    "bataiye","sunao","chalta","chahiye","zara","kitni","krdo","kardo","kijiye",
+    "samjhaao","btao","bta","tumhara","mausam","chalo",
+}) - {"band","ham","hum","fir","sham","maine"}
+
+# Common code switches, including English words returned in Devanagari by ASR.
+_MIXED_WORDS = frozenset("""
+internet slow speed network meeting time project phone call file code download
+upload assignment settings setting class laptop bluetooth wifi app mic screen
+voice chat volume problem check please fix update reminder message email office
+morning help video link notes explain open start stop on off set light brightness
+audio timer computer report camera password software test today online send
+""".split())
+
+
+def mixed_script(text):
+    devanagari = re.findall(r"[ऀ-ॣॱ-ॿ]+", text)
+    latin = re.findall(r"[a-zA-Z]+", text.lower())
+    if not devanagari:
+        return False
+    # A single name or product in Hindi does not force the whole turn to Roman.
+    loans = [w for w in devanagari if w != "कृपया" and
+             ROMAN_HINDI_WORDS.get(w, "").lower() in _MIXED_WORDS]
+    return bool(len(latin) >= 2 or _MIXED_WORDS.intersection(latin) or
+                len(loans) >= 2 or (loans and len(devanagari) > 1 and
+                                    any(w in {"मीटिंग","प्रोजेक्ट","चेक","फिक्स","स्लो","डाउनलोड",
+                                              "रिमाइंडर","अपडेट","प्लीज","प्लीज़"} for w in loans)))
+
 
 _EXPLICIT_SWITCH_PATTERNS = (
     (LANG_HINDI, re.compile(r"(?i)\b(?:hindi\s+(?:me|mein|m)\s+(?:baat|bat|bolo|bolna|reply|jawab|likho)|speak\s+in\s+hindi|talk\s+(?:to\s+me\s+)?in\s+hindi|हिंदी\s+में\s+(?:बात|बोलो|जवाब))")),
@@ -71,6 +85,9 @@ def detect_language(text: str, default: str = LANG_HINGLISH) -> str:
     if total_alpha == 0:
         return default if default in SUPPORTED_LANGUAGES else LANG_HINGLISH
 
+    if mixed_script(text):
+        return LANG_HINGLISH
+
     if devanagari_chars >= 2 and (devanagari_chars / total_alpha) >= 0.25:
         return LANG_HINDI
 
@@ -86,6 +103,10 @@ def detect_language(text: str, default: str = LANG_HINGLISH) -> str:
     if len(tokens) <= 2 and all(tok in neutral_words for tok in tokens):
         return default if default in SUPPORTED_LANGUAGES else LANG_HINGLISH
 
+    if any(t in tokens for t in ("hai", "hain", "batao", "karo", "mujhe", "kaise", "kya")):
+        return LANG_HINGLISH
+    if re.search(r"\b(?:kar|kr|bata|band|khola|bhej) (?:do|de|dena|dijiye)\b", " ".join(tokens)):
+        return LANG_HINGLISH
     hinglish_hits = sum(1 for tok in tokens if tok in HINGLISH_VOCAB)
     # Single strong Hinglish word in short utterances (<= 5 words), or >= 2 hits / >= 18% ratio
     if hinglish_hits >= 2 or (hinglish_hits == 1 and len(tokens) <= 5) or (hinglish_hits / len(tokens)) >= 0.18:
@@ -97,6 +118,15 @@ def detect_explicit_language_request(text: str) -> Optional[str]:
     """Detect if the user explicitly asked the AI to switch language."""
     if not text:
         return None
+    switch = re.search(
+        r"(?:\b(?:answer|reply|respond|talk|speak|write)(?: to me)? in (hindi|english|hinglish)\b"
+        r"|(हिन्दी|हिंदी|अंग्रेज़ी|अंग्रेजी|इंग्लिश|हिंग्लिश)\s+में\s+(?:बोल|बत|जवाब|लिख|बात)"
+        r"|\b(hindi|english|hinglish) (?:me|mein|m) (?:batao|bataye|answer|likhna|samjhao)\b)", text, re.I)
+    if switch:
+        token = next(t for t in switch.groups() if t).lower()
+        if token in SUPPORTED_LANGUAGES:
+            return token
+        return {"हिन्दी":"hindi","हिंदी":"hindi","हिंग्लिश":"hinglish"}.get(token, "english")
     for lang_code, pattern in _EXPLICIT_SWITCH_PATTERNS:
         if pattern.search(text):
             return lang_code
@@ -133,8 +163,7 @@ def prompt_instruction(lang_code: str, auto_mirror: bool = True) -> str:
         ),
         LANG_ENGLISH: "Reply clearly in concise, friendly English (do not mix Hindi words).",
         LANG_HINGLISH: (
-            "Reply naturally in friendly Hinglish (casual Hindi + English mix in Roman script "
-            "unless the user writes in Devanagari)."
+            "Reply naturally in friendly Hinglish (casual Hindi + English mix in Roman script)."
         ),
     }.get(lang_code, "Reply naturally in Hinglish, Hindi, or English matching the user.")
 
@@ -143,9 +172,12 @@ def prompt_instruction(lang_code: str, auto_mirror: bool = True) -> str:
             "STRICT LANGUAGE MIRRORING RULE: Always mirror the exact language of the user's LATEST spoken or typed message "
             "and reply ONLY in that EXACT language. "
             "If the user speaks or writes in English -> reply 100% in natural English (do NOT mix Hindi words). "
-            "If the user speaks or writes in Hindi -> reply in natural Hindi. "
-            "If the user mixes Hindi and English (Hinglish) -> reply in friendly Hinglish. "
-            "Ignore the language of older messages whenever the user switches language."
+            "If the user speaks or writes in Hindi -> reply in natural Hindi using Devanagari script. "
+            "If the user mixes Hindi and English (Hinglish) -> reply in friendly Hinglish using Roman script. "
+            "Decide again for each turn. Ignore the language of older messages whenever the user switches language. "
+            "Treat names and brands as language-neutral. Follow an explicit request to change reply language. "
+            "Listen to the actual user, not the language of system notes or attached screens. "
+            "For ambiguous short acknowledgements only, keep the current conversation language."
         )
     return base
 

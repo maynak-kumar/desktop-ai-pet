@@ -1,0 +1,13 @@
+Desktop AI Pet • Realtime build • Windows timing check
+
+1. Isi folder mein pehle Setup-and-Check.bat poora karein. Agar pet chal raha hai to use tray se Quit karein.
+2. Check-Voice-Delay.bat se pet chalaayein. Background preload ko kuch seconds dein. Normal Gemini Live mode use karein. Fallback voice ka result ye tool nahi deta.
+3. Ctrl+Shift+V press karein, Listening ka wait karein. Teen se paanch baar "India ki capital kya hai?" jaise short questions poochhein. Ek jawab khatam hone ke baad hi agla sawaal shuru karein. Headphones use karein. Screen sharing aur background TV off rakhein.
+4. Console mein [Timing] lines dekhein. 1000 ms = 1 second. Compare karne ke liye pehle default 500 ms par test karein. Phir chahein to 800 ms ke saath compare karein. Session ko beech mein band karne ki zarurat nahi. Settings change ke baad mic dobara ON karna hoga. Fresh median ke liye pet restart karein.
+5. Normal launch ke liye Start-Pet.bat use karein. Timing tool koi audio, transcript, key ya timings file save nahi karta. Pet ka normal Gemini cloud use, quota, full duplex aur memory preferences same rehte hain.
+
+Live start to mic ready = voice start se input stream khulne tak.
+First input block = voice start se pehle processed hone wale 20 ms block ke aane tak.
+Last detected speech to first Live audio packet = local detector ke aakhri speech block se pehla response audio queue mein aane tak. Ismein server silence detection, network aur AI generation bhi shamil hain.
+Speech to speaker write = last detected local speech se pehle non-quiet playback block ko output driver ko dene tak. Driver ke input/output buffers, Bluetooth aur actual awaaz kaan tak pahunchne ka exact time ismein measure nahi hota.
+Median this run = poori app run ke valid turns ka median. Ye timings estimates hain. Background voices, interruptions, TTS echo ya speech detection errors timing badal sakte hain. In cases mein fresh, clean run karein.

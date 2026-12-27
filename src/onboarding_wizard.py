@@ -255,8 +255,10 @@ class OnboardingWizard(QDialog):
             pass
         if self._settings.mic_name:
             idx = self.mic_combo.findData(self._settings.mic_name)
-            if idx >= 0:
-                self.mic_combo.setCurrentIndex(idx)
+            if idx < 0:
+                self.mic_combo.addItem("Disconnected • " + self._settings.mic_name, self._settings.mic_name)
+                idx = self.mic_combo.count() - 1
+            self.mic_combo.setCurrentIndex(idx)
 
         self.room_combo = QComboBox(card)
         self.room_combo.addItems(list(aq.MODES))
@@ -280,6 +282,17 @@ class OnboardingWizard(QDialog):
         self.barge_check.setChecked(self._settings.barge_in_enabled)
         c_lay.addWidget(self.one_turn_check)
         c_lay.addWidget(self.barge_check)
+        self.duplex_check = QCheckBox("Full duplex • send mic audio to Gemini during Live replies", card)
+        self.duplex_check.setChecked(self._settings.full_duplex)
+        def sync_duplex():
+            enabled = self.barge_check.isChecked() and self.room_combo.currentText() != "Low CPU"
+            self.duplex_check.setEnabled(enabled)
+            if not enabled:
+                self.duplex_check.setChecked(False)
+        self.barge_check.toggled.connect(sync_duplex)
+        self.room_combo.currentTextChanged.connect(sync_duplex)
+        sync_duplex()
+        c_lay.addWidget(self.duplex_check)
 
         lay.addWidget(card)
         lay.addStretch(1)
@@ -423,6 +436,8 @@ class OnboardingWizard(QDialog):
             language=self.language_combo.currentText(),
             pet_size=self.size_spin.value(),
             mic_name=self.mic_combo.currentData() or "",
+            mic_floor=self._settings.mic_floor if (self.mic_combo.currentData() or "") == self._settings.mic_name else 55,
+            full_duplex=self.duplex_check.isChecked() and self.duplex_check.isEnabled(),
             audio_mode=self.room_combo.currentText(),
             speaker_eq=self.eq_combo.currentText(),
             shortcut_toggle_voice=self.shortcut_btn.value,

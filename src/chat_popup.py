@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 from src.memory import command
+from src import speech_text
 import re
 from datetime import datetime
 from typing import Optional
@@ -152,6 +153,10 @@ class ChatPopup(QWidget):
         self._pet_name = pet_name
         self._include_screen = include_screen_default
         self._active_stream_bubble: Optional[_MessageBubble] = None
+        self.voice_language = "Auto"
+        self._voice_user = self._voice_answer = None
+        self._voice_input = self._voice_output = ""
+        self._low_turn = self._low_bubble = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(14, 14, 14, 14)
@@ -558,6 +563,55 @@ class ChatPopup(QWidget):
         self._scroll_bottom()
         return bubble
 
+    @staticmethod
+    def _voice_text(bubble, text):
+        # Transcript characters (including *, _ and <) are literal speech.
+        bubble._raw_text = text
+        bubble._body.setTextFormat(Qt.TextFormat.PlainText)
+        bubble._body.setText(text)
+
+    def show_low_transcript(self, turn, text):
+        if not text.strip():
+            return
+        if self._low_turn != turn:
+            self._low_turn = turn
+            self._low_bubble = self._add_bubble("You", "", "user")
+        self._voice_text(self._low_bubble, text)
+        self._scroll_bottom()
+
+    def append_voice_chunk(self, chunk):
+        self._voice_input = speech_text.merge(self._voice_input, chunk)
+        if not self._voice_input.strip():
+            return
+        if self._voice_user is None:
+            self._voice_user = self._add_bubble("You", "", "user")
+            # Live transcription and audio are independent streams. The reply
+            # can arrive before the first input transcription.
+            if self._voice_answer is not None:
+                index = self._msg_layout.indexOf(self._voice_answer.parentWidget())
+                if index >= 0:
+                    self._msg_layout.insertWidget(index, self._voice_user.parentWidget())
+        self._voice_text(self._voice_user, speech_text.display(self._voice_input.strip()))
+        if self._voice_answer is not None:
+            self._show_voice_answer()
+        self._scroll_bottom()
+
+    def _show_voice_answer(self):
+        language = speech_text.reply_language(self._voice_input, self.voice_language) if self._voice_input else None
+        self._voice_text(self._voice_answer, speech_text.display(self._voice_output.strip(), language))
+
+    def append_voice_answer(self, chunk):
+        self._voice_output = speech_text.merge(self._voice_output, chunk)
+        if self._voice_output.strip():
+            if self._voice_answer is None:
+                self._voice_answer = self._add_bubble(self._pet_name, "", "assistant")
+            self._show_voice_answer()
+            self._scroll_bottom()
+
+    def finish_voice_turn(self):
+        self._voice_user = self._voice_answer = None
+        self._voice_input = self._voice_output = ""
+
     def append_user_message(self, text: str) -> None:
         self._active_stream_bubble = None
         self._add_bubble("You", text, "user")
@@ -605,6 +659,8 @@ class ChatPopup(QWidget):
         self.send_text_requested.emit(text, self._include_screen)
 
     def _on_clear_clicked(self) -> None:
+        self.finish_voice_turn()
+        self._low_turn = self._low_bubble = None
         self._active_stream_bubble = None
         while self._msg_layout.count() > 2:
             item = self._msg_layout.takeAt(1)
