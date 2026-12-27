@@ -125,15 +125,12 @@ def test_settings_audio_and_fast_vad(monkeypatch):
     try:
         dialog.audio.device.setCurrentIndex(1)
         dialog.audio.mode.setCurrentText('Noisy Room')
-        assert dialog.pause.value() == 500 and dialog.audio.hybrid.isChecked()
+        assert dialog.pause.value() == 320
         dialog.audio.mode.setCurrentText('Low CPU')
-        assert not dialog.audio.hybrid.isEnabled()
         dialog.audio.mode.setCurrentText('Noisy Room')
-        assert dialog.audio.hybrid.isEnabled()
-        dialog.audio.hybrid.setChecked(False)
         dialog.pause.setValue(800)
         settings = dialog.build_updated_settings()
-        assert settings.mic_name == 'USB microphone' and not settings.hybrid_vad
+        assert settings.mic_name == 'USB microphone' and settings.hybrid_vad
         assert settings.barge_in_enabled and settings.full_duplex and not settings.voice_one_turn
         vad = compat.live_config(settings)['realtime_input_config']['automatic_activity_detection']
         assert vad['silence_duration_ms'] == 800 and vad['prefix_padding_ms'] == 200

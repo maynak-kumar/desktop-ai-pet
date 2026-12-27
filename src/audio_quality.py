@@ -131,7 +131,7 @@ class Cleaner:
             except Exception as exc:
                 self.detector=None
                 log.warning("Switching to energy detection: %s",exc)
-        vad_threshold=(.35 if self.mode=="Noisy Room" else .11)/self.sensitivity
+        vad_threshold=(.35 if self.mode=="Noisy Room" else .16)/self.sensitivity
         speech=self.prob>=vad_threshold
         # Allow soft/whispered speech with lower energy and lower Silero confidence.
         quiet_energy=level>=max(22.,threshold*.60) and self.prob>=.04
@@ -141,10 +141,19 @@ class Cleaner:
             speech=speech or low_energy_speech
         if self.detector is None:
             speech=level>threshold
+            if self.mode=="Low CPU":
+                fft=np.fft.rfft(x)
+                mag=np.abs(fft)
+                if len(mag)>2:
+                    dominant=int(np.argmax(mag))
+                    dominant_hz=dominant*16000/max(2,len(x))
+                    concentration=float(mag[dominant]/max(1.,np.sum(mag)))
+                    if 70 <= dominant_hz < 300 and concentration>.55:
+                        speech=False
         # Reject isolated clicks while preserving soft speech onset quickly.
         self.onset = min(3200,self.onset+len(x)) if speech else 0
         if self.hang==0 and (self.detector is None or self.mode=="Noisy Room" or low_energy_speech):
-            speech = self.onset>=640
+            speech = self.onset >= (1280 if low_energy_speech else 640)
         if speech:
             self.hang=1920
         else:
@@ -187,7 +196,7 @@ class Cleaner:
         if self.active:
             target=np.clip(3200/max(level,1),.40,6.5)*self.sensitivity
         elif level>threshold:
-            target=.85 if self.mode!="Noisy Room" else .55
+            target=.15 if self.mode=="Low CPU" else (.85 if self.mode!="Noisy Room" else .55)
         else:
             target=.15 if self.mode!="Noisy Room" else .10
         # Smooth gain changes. Clamp loud peaks even on the first frame.

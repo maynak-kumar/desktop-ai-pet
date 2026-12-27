@@ -24,7 +24,7 @@ def test_settings_dialog_dark_theme_on_top_and_english():
     dlg = SettingsDialog(AppSettings())
     try:
         qss = dlg.styleSheet()
-        assert "#0E0F13" in qss and "#6366F1" in qss
+        assert "#0B0D12" in qss and "#6366F1" in qss
         assert bool(dlg.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
         assert "Ek jawab" not in dlg.one_turn.text()
         assert "Bolkar" not in dlg.barge.text()

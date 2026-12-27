@@ -1,6 +1,12 @@
 name: DesktopPetAI Windows release
 on:
   workflow_dispatch:
+    inputs:
+      release:
+        description: 'Create a draft release for src.__version__'
+        required: true
+        default: false
+        type: boolean
   push:
     tags: ['v*']
 
@@ -80,7 +86,7 @@ jobs:
 
   release:
     needs: windows
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') || inputs.release
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -94,6 +100,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
-            --title "Desktop AI Pet $GITHUB_REF_NAME" \
-            --notes-file "RELEASE-NOTES-$GITHUB_REF_NAME.md" dist/*.exe dist/*.sha256
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            version=$(python -c 'import src; print(src.__version__)')
+            tag="v$version"
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" --clobber dist/*.exe dist/*.sha256
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --draft \
+              --title "Desktop AI Pet $tag" \
+              --notes-file "RELEASE-NOTES-$tag.md" dist/*.exe dist/*.sha256
+          fi
