@@ -339,6 +339,16 @@ class ToolExecutor:
         if recurrence not in VALID_RECURRENCES:
             recurrence = "none"
 
+        current = now if now is not None else ClockService.now_local()
+        if parsed.unix_utc < current.timestamp() - 60:
+            upcoming = ClockService.next_occurrence(parsed.dt_local, recurrence, current.timestamp())
+            if upcoming is None:
+                return {
+                    "ok": False,
+                    "error": f"'{time_expr}' has already passed. Ask the user for a future time.",
+                }
+            parsed = ClockService.from_datetime(upcoming, parsed.source)
+
         lang = self._active_language(params.get("language"))
         message = str(params.get("message") or title).strip()
         reminder_id = self.db.create_reminder(
@@ -418,6 +428,9 @@ class ToolExecutor:
         note = str(params.get("memory_note") or "").strip()
         category = str(params.get("category") or "general").strip()
         importance = int(params.get("importance") or 4) if str(params.get("importance", "4")).isdigit() else 4
+
+        if self.memory_engine is not None and not self.memory_engine.is_memory_active():
+            return {"ok": False, "error": "Memory is turned off in Settings. Nothing was saved."}
 
         saved_items: List[str] = []
         if key and value:

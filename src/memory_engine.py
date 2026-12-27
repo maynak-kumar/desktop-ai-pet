@@ -136,13 +136,23 @@ class MemoryEngine:
         self._extract_lock = threading.Lock()
         self._extracting = False
 
-        if settings.memory_notes:
-            self.db.migrate_legacy_memory_notes(settings.memory_notes)
+        self._import_legacy_notes()
+
+    def _import_legacy_notes(self) -> None:
+        """Move old notes into the database once. After that the database is the only copy."""
+        if self._settings.memory_notes:
+            self.db.import_legacy_notes_once(self._settings.memory_notes)
+            self._settings.memory_notes = ""
 
     def update_settings(self, settings: AppSettings) -> None:
         self._settings = settings
-        if settings.memory_notes:
-            self.db.migrate_legacy_memory_notes(settings.memory_notes)
+        self._import_legacy_notes()
+
+    def clear_conversations(self) -> None:
+        """Forget the saved chat. Facts in Memory & Profile are kept."""
+        self.db.clear_conversations()
+        self._user_turns_since_extract = 0
+        self._signal = False
 
     def is_memory_active(self) -> bool:
         return bool(self._settings.memory_enabled or getattr(self._settings, "auto_memory_enabled", False))
@@ -170,6 +180,9 @@ class MemoryEngine:
         if not self.is_memory_active():
             return turn_lang
 
+        if legacy_memory.SECRET.search(clean):
+            # Never write passwords, OTPs or keys to disk or send them again later.
+            return turn_lang
         self.db.add_conversation(role=role, text=clean, source=source, language=turn_lang)
 
         if role == "user":

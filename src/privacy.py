@@ -38,6 +38,7 @@ class Window:
     app: str
     title: str
     rect: tuple
+    opaque: bool = True
 
 
 def intersection(a, b):
@@ -67,6 +68,29 @@ def check_windows(windows, rect, rules, target=None):
             raise Denied("A blocked or unidentified app overlaps this area. Minimize it first.")
         if above:
             raise Denied("Another window covers the target. Bring your app to the front.")
+
+
+def remainder(rect, cover):
+    """Parts of rect left uncovered by another rectangle."""
+    hit = intersection(rect, cover)
+    if hit is None:
+        return [rect]
+    x, y, r, d = rect
+    a, b, c, e = hit
+    return [p for p in ((x, y, r, b), (x, e, r, d), (x, b, a, e), (c, b, r, e)) if p[0] < p[2] and p[1] < p[3]]
+
+
+def blocked_visible(wins, rect, rules):
+    """True if any part of a blocked or private window can be seen inside rect."""
+    terms = PRIVATE + tuple(line.strip().casefold() for line in rules.splitlines() if line.strip())
+    visible = [rect]
+    for win in wins:  # front to back
+        if (any(term in (win.app + " " + win.title).casefold() for term in terms)
+                and any(intersection(win.rect, part) for part in visible)):
+            return True
+        if win.opaque:
+            visible = [p for part in visible for p in remainder(part, win.rect)]
+    return False
 
 
 def windows():
@@ -99,7 +123,8 @@ def windows():
             app = psutil.Process(pid).name()
         except psutil.Error:
             app = ""
-        result.append(Window(hwnd, app, gui.GetWindowText(hwnd), rect))
+        result.append(Window(hwnd, app, gui.GetWindowText(hwnd), rect,
+                             not gui.GetWindowLong(hwnd, -20) & 0x80020))  # layered or click-through
         return True
     gui.EnumWindows(visit, None)
     return result

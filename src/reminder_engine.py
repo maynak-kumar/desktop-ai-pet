@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Optional
 
 try:
@@ -28,9 +28,10 @@ except ImportError:  # Allows running pure-Python tests without Qt installed
 
 
 from src.brain_db import BrainDB, ReminderRow
+from src.clock_service import ClockService
 from src.config import AppSettings
 from src.network_monitor import NetworkMonitor
-from src.proactive_speaker import ProactiveSpeaker
+from src.proactive_speaker import ProactiveSpeaker, build_spoken_fallback_text
 
 logger = logging.getLogger(__name__)
 
@@ -38,26 +39,13 @@ LATE_GRACE_SECONDS = 90.0
 MAX_RETRIES = 5
 
 
-def compute_next_recurrence(reminder: ReminderRow) -> Optional[datetime]:
-    """Compute the next local datetime for daily, weekly, or weekdays recurring reminders."""
-    rec = (reminder.recurrence or "none").lower()
-    if rec == "none":
-        return None
+def compute_next_recurrence(reminder: ReminderRow, after: Optional[float] = None) -> Optional[datetime]:
+    """Next local datetime of a recurring reminder, skipping any that are already past `after`."""
     try:
         dt = datetime.fromisoformat(reminder.due_at_local)
     except ValueError:
         return None
-
-    if rec == "daily":
-        return dt + timedelta(days=1)
-    if rec == "weekly":
-        return dt + timedelta(days=7)
-    if rec == "weekdays":
-        nxt = dt + timedelta(days=1)
-        while nxt.weekday() >= 5:  # Skip Saturday (5) and Sunday (6)
-            nxt += timedelta(days=1)
-        return nxt
-    return None
+    return ClockService.next_occurrence(dt, reminder.recurrence, after)
 
 
 class ReminderEngine(QObject):
@@ -102,6 +90,7 @@ class ReminderEngine(QObject):
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
+        self.db.recover_interrupted_reminders()
         self._thread = threading.Thread(target=self._run_loop, name="ReminderEngine", daemon=True)
         self._thread.start()
 
@@ -151,16 +140,20 @@ class ReminderEngine(QObject):
             # ONLINE: deliver both missed_offline and due pending reminders
             candidates = self.db.get_missed_reminders(now_utc=ts)
             for rem in candidates:
-                if rem.retry_count >= MAX_RETRIES:
-                    self.db.update_reminder_status(rem.id, "cancelled")
-                    continue
                 if not self.network.is_online:
                     self.db.update_reminder_status(rem.id, "missed_offline")
                     break
 
                 is_late = (rem.status == "missed_offline") or ((ts - rem.due_at_utc) > LATE_GRACE_SECONDS)
                 self.db.update_reminder_status(rem.id, "speaking")
-                ok, spoken_text = self.speaker.speak_reminder(rem, is_late=is_late)
+                try:
+                    ok, spoken_text = self.speaker.speak_reminder(rem, is_late=is_late)
+                except Exception as exc:
+                    logger.warning("Reminder voice failed: %s", exc)
+                    ok, spoken_text = False, ""
+                if not ok and self.network.is_online and rem.retry_count + 1 >= MAX_RETRIES:
+                    # No voice or no speaker. Show it on screen rather than lose it.
+                    ok, spoken_text = True, build_spoken_fallback_text(rem, is_late=is_late)
 
                 if ok:
                     final_status = "delivered_late" if is_late else "delivered"
@@ -176,7 +169,7 @@ class ReminderEngine(QObject):
                             )
                         except ValueError:
                             pass
-                    self._schedule_next_if_recurring(rem)
+                    self._schedule_next_if_recurring(rem, ts)
                     self.reminder_triggered.emit(rem.id, spoken_text, is_late)
                     delivered_count += 1
                 else:
@@ -188,8 +181,8 @@ class ReminderEngine(QObject):
 
         return delivered_count
 
-    def _schedule_next_if_recurring(self, reminder: ReminderRow) -> None:
-        nxt_local = compute_next_recurrence(reminder)
+    def _schedule_next_if_recurring(self, reminder: ReminderRow, after: Optional[float] = None) -> None:
+        nxt_local = compute_next_recurrence(reminder, after)
         if nxt_local is None:
             return
         nxt_utc = nxt_local.astimezone(timezone.utc)
