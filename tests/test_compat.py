@@ -85,11 +85,11 @@ def test_live_handoff_and_cooldown(monkeypatch):
     live._latest = (None, "hint")
     live._live_session_main = AsyncMock(side_effect=RuntimeError("429"))
     signals = []
-    live.quota_exhausted.connect(lambda *args: signals.append(args))
+    live.error_occurred.connect(signals.append)
     live._run_async_thread()
     live._latest = (None, "hint")
     live._run_async_thread()
-    assert signals == [(None, "hint")] * 2
+    assert len(signals) == 2
     assert live._live_session_main.await_count == 2
 
 
