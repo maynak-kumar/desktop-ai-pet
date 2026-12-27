@@ -47,6 +47,23 @@ def test_gain_tracks_speech_without_overflow():
     assert aq.rms(aq.samples(raised))>2*aq.rms(aq.samples(quiet))
     assert max(abs(aq.samples(cleaner.process(tone(500,31500)))))<=29200
 
+def test_quiet_sustained_speech_is_not_missed():
+    cleaner=aq.Cleaner(AppSettings(audio_mode="Auto"))
+    cleaner.detector=lambda x: .10
+    cleaner.noise=45
+    quiet=tone(500,90)
+    active=[bool(cleaner.process(quiet)) for _ in range(15)]
+    assert sum(active)>=10
+
+def test_quiet_energy_click_does_not_start_recording():
+    cleaner=aq.Cleaner(AppSettings(audio_mode="Auto"))
+    cleaner.detector=lambda x: .10
+    cleaner.noise=45
+    click=tone(500,90,n=320)
+    cleaner.process(click)
+    cleaner.process(click)
+    assert not cleaner.active
+
 @pytest.mark.parametrize("eq",aq.EQ)
 def test_speaker(eq):
     voice=aq.Speaker(AppSettings(speaker_eq=eq,voice_volume=150))

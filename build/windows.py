@@ -110,7 +110,7 @@ def bundle():
     stage.mkdir(parents=True)
     launcher()
     dependencies()
-    shutil.copytree(root / "assets", stage / "assets", ignore=shutil.ignore_patterns("whisper_models"))
+    shutil.copytree(root / "assets", stage / "assets")
     (stage / "src").mkdir()
     for file in (root / "src").glob("*.py"):
         shutil.copyfile(file, stage / "src" / file.name)

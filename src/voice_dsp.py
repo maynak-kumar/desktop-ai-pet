@@ -23,58 +23,6 @@ class SpeechDetector:
         return max(probs, default=self.probability)
 
 
-class SoftSpeech:
-    """Notice whispering, which has no pitch and can score near zero in Silero.
-
-    Whispers are breath noise shaped by the mouth. The formants leave clear
-    peaks above 700 Hz, while hiss and key presses have a flat spectrum and
-    thuds or hum stay below it. The floor is a low percentile of recent levels,
-    so a steady fan becomes the floor.
-    """
-    WINDOW = 25    # 500 ms of 20 ms blocks
-    NEEDED = 9     # blocks with a whispered spectrum inside the window
-    HOLD = 20      # 400 ms. Whispered words fade between syllables
-    RUN = 9        # one unbroken 180 ms stretch. Key presses fade sooner
-
-    def __init__(self):
-        self.levels = deque(maxlen=100)  # 2 s
-        self.hits = deque(maxlen=self.WINDOW)
-        self.runs = deque(maxlen=self.WINDOW)
-        self.run = 0
-        self.peak = 0.
-        self.held = 0
-
-    def voiced(self):
-        """A clear voice needs no help. Holding on would only delay the reply."""
-        self.hits.clear()
-        self.run = self.held = 0
-
-    def __call__(self, x, level, sensitivity=1.):
-        import numpy as np
-        self.levels.append(level)
-        shaped = loud = False
-        if len(self.levels) >= 15 and len(x) >= 160:
-            floor = max(8., float(np.percentile(self.levels, 15)))
-            # A decaying strike drops far below its own peak. Syllables hold.
-            self.peak = max(level, self.peak * .93)
-            loud = level >= max(max(40., floor * 3.5) / sensitivity, self.peak * .12)
-            if loud:
-                power = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2 + 1e-9
-                hz = np.fft.rfftfreq(len(x), 1 / 16000)
-                breath = power[(hz >= 700) & (hz < 6000)]
-                flat = float(np.exp(np.mean(np.log(breath))) / np.mean(breath))
-                shaped = breath.sum() >= .25 * power.sum() and flat <= .22
-        self.run = self.run + 1 if loud else 0
-        self.hits.append(shaped)
-        self.runs.append(self.run)
-        if shaped and sum(self.hits) >= self.NEEDED and max(self.runs) >= self.RUN:
-            self.held = self.HOLD
-        elif self.held:
-            # Confirmed already. Soft consonants only need to rise above the room.
-            self.held = self.HOLD if shaped and sum(self.hits) >= 6 else self.held - 1
-        return self.held > 0
-
-
 class RenderReference:
     """Pair 24 kHz post-EQ playback with capture without sharing native APM calls."""
     def __init__(self):
@@ -154,9 +102,7 @@ class Interruption:
         threshold = (120 if self.headphones else 260) / cleaner.sensitivity
         voiced = cleaner.active and cleaner.raw_level >= threshold
         if cleaner.detector is not None:
-            # Without speaker echo to confuse it, a whisper may interrupt too.
-            voiced = voiced and (cleaner.prob >= (.40 if self.headphones else .60)
-                                 or self.headphones and getattr(cleaner, "whisper", False))
+            voiced = voiced and cleaner.prob >= (.40 if self.headphones else .60)
         elif not self.headphones:
             voiced = voiced and cleaner.raw_level >= max(525, cleaner.noise * 4)
         self.hits = self.hits + count if voiced else 0

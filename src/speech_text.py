@@ -54,7 +54,7 @@ _TRANSCRIBE = (
     "Detect the language of this clip independently. Write Hindi in Devanagari, "
     "English in English and mixed Hindi-English (Hinglish) entirely in Latin "
     "letters using normal Roman Hindi spelling. Write any other language in its "
-    "own usual script. The speaker may be whispering. Keep names, numbers, repeated "
+    "own usual script. Keep names, numbers, repeated "
     "words and English technical terms. If no intelligible speech return only [unclear]."
 )
 

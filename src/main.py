@@ -698,8 +698,7 @@ class DesktopPetApp(QObject):
 
     def _prepare_voice(self):
         self._probe_voice()
-        if self._settings.prefer_fallback_voice or (
-                self._settings.auto_voice_data and get_resource_path("local-whisper").is_dir()):
+        if self._settings.prefer_fallback_voice:
             self.fallback.preload()
         if not self._settings.prefer_fallback_voice:
             self.live.preload()

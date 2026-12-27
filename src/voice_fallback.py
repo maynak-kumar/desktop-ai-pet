@@ -44,7 +44,7 @@ logger = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16000
 BLOCK_FRAMES = 320  # 20 ms
-PRE_ROLL_BLOCKS = 35  # 700 ms. A whisper takes longer to confirm than a voice.
+PRE_ROLL_BLOCKS = 25
 MAX_RECORD_SECONDS = 14.0
 WAIT_SPEECH_TIMEOUT = 8.0
 
@@ -83,8 +83,8 @@ def enhance_pcm16_chunk(
     return struct.pack("<" + "h" * count, *boosted)
 
 
-def normalize_pcm16(pcm_bytes: bytes, target_peak: float = 26000.0, max_gain: float = 12.0) -> bytes:
-    """Remove DC offset and normalize quiet recordings so Gemini Flash & Whisper hear soft speech clearly."""
+def normalize_pcm16(pcm_bytes: bytes, target_peak: float = 26000.0, max_gain: float = 16.0) -> bytes:
+    """Remove DC offset and normalize quiet recordings for Gemini Flash."""
     count = len(pcm_bytes) // 2
     if count <= 0:
         return pcm_bytes
@@ -92,7 +92,7 @@ def normalize_pcm16(pcm_bytes: bytes, target_peak: float = 26000.0, max_gain: fl
     mean = sum(samples) / float(count)
     centered = [s - mean for s in samples]
     peak = max(abs(s) for s in centered)
-    if peak < 45.0:
+    if peak < 25.0:
         return pcm_bytes
     gain = min(max_gain, target_peak / peak)
     if gain <= 1.05:
@@ -267,8 +267,6 @@ class FallbackVoiceManager(QObject):
     def preload():
         def prepare():
             try:
-                from src.local_speech import local_text
-                local_text(None)
                 import src.audio_quality
                 import av
                 from google.genai import types
@@ -280,15 +278,10 @@ class FallbackVoiceManager(QObject):
         import sounddevice as sd
 
         from src.audio_quality import Cleaner
-        from src.local_speech import Preview
-
         # A barge-in hands over the open device, Silero state and initial syllables.
         # No close/reopen gap between switching off TTS and recording the question.
         pending, self._handover = self._handover, None
         with ExitStack() as stack:
-            preview = Preview(self)
-            self.transcript_id = preview.turn
-            stack.callback(preview.finish)
             if pending:
                 owner, stream, captured, cleaner, chunks = pending
                 stack.enter_context(owner)
@@ -333,8 +326,6 @@ class FallbackVoiceManager(QObject):
                         return None
                     continue
                 chunks.append(block)
-                if cleaner.active:
-                    preview.sample(chunks)
                 if now - last_speech >= pause or now - speech_start >= MAX_RECORD_SECONDS:
                     break
         if not chunks or self._stop_event.is_set():
@@ -663,9 +654,6 @@ class FallbackVoiceManager(QObject):
                 self.status_message.emit("Explaining underlined area..." if cur_bundle is not None and not wav_bytes and not pcm_bytes else "Thinking (Gemini Flash)...")
                 if wav_bytes is None and pcm_bytes is not None:
                     wav_bytes = pcm16_to_wav_bytes(pcm_bytes, SAMPLE_RATE)
-                    if self.upload_rate() < 300:
-                        from src.local_speech import final_text
-                        self.transcript = final_text(pcm_bytes, self._stop_event.is_set)
                 if self._stop_event.is_set():
                     return
                 reply = self._ask_gemini_flash_audio(wav_bytes, cur_bundle, cur_hint)

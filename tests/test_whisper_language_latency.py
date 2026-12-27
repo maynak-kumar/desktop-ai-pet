@@ -1,4 +1,4 @@
-"""Whispered speech, any-language replies and reply latency. No network, mic or API key."""
+"""Any-language replies and reply latency. No network, mic or API key."""
 import asyncio
 import threading
 import time
@@ -15,7 +15,7 @@ from src.config import AppSettings
 from src.gemini_live import GeminiLiveManager
 from src.language_engine import LanguageTracker, detect_language, edge_tts_voice, speech_culture
 from src.roman_hindi import romanize
-from src.voice_dsp import Interruption, SoftSpeech
+from src.voice_dsp import Interruption
 
 RATE = 16000
 
@@ -24,59 +24,6 @@ def room(seconds, seed=1):
     return np.random.default_rng(seed).standard_normal(int(seconds * RATE)) * 20
 
 
-def whispered(seconds=2.0, seed=2, loud=200):
-    """Breath noise through moving mouth resonances, in syllables. No pitch."""
-    rng = np.random.default_rng(seed)
-    out = []
-    for i in range(int(seconds / .3)):
-        n = int(.24 * RATE)
-        x = np.zeros(n)
-        for f in ((900, 1500, 2600), (700, 1900, 2800), (800, 1200, 2400))[i % 3]:
-            b, a = signal.iirpeak(f, 9, fs=RATE)
-            x += signal.lfilter(b, a, rng.standard_normal(n))
-        out += [x / np.sqrt(np.mean(x * x)) * loud * np.hanning(n) ** .3, np.zeros(int(.06 * RATE))]
-    return np.concatenate(out)
-
-
-def feed(x):
-    soft = SoftSpeech()
-    return [soft(b, rms(b)) for b in x[:len(x) // 320 * 320].reshape(-1, 320)]
-
-
-def test_whisper_is_noticed_and_common_noise_is_not():
-    speech = whispered()
-    x = np.concatenate((room(1), speech + room(len(speech) / RATE, 3)))
-    hits = feed(x)
-    assert not any(hits[:50])
-    assert any(hits[50:85]), "must confirm inside the 700 ms pre-roll"
-
-    rng = np.random.default_rng(4)
-    hiss = room(5)
-    hiss[2 * RATE:] += rng.standard_normal(3 * RATE) * 300
-    assert not any(feed(hiss))
-    keys = room(6)
-    for start in range(RATE, 5 * RATE, RATE // 6):
-        keys[start:start + 640] += rng.standard_normal(640) * 2500 * np.exp(-np.arange(640) / 200)
-    assert not any(feed(keys))
-    assert not any(feed(room(4) + 400 * np.sin(2 * np.pi * 120 * np.arange(4 * RATE) / RATE)))
-
-
-def test_cleaner_hears_whisper_when_silero_hears_nothing():
-    c = Cleaner(AppSettings())
-    c.apm = None
-    c.detector = lambda x: 0.
-    x = np.concatenate((room(1), whispered()))
-    active = [c.process(b.astype("<i2").tobytes()) and c.active for b in x[:len(x)//320*320].reshape(-1, 320)]
-    assert not any(active[:50]) and sum(active[50:]) > 60
-    assert Cleaner(AppSettings(audio_mode="Noisy Room")).soft is None
-    assert Cleaner(AppSettings(audio_mode="Low CPU")).soft is None
-
-
-@pytest.mark.parametrize("headphones,expected", [(True, True), (False, False)])
-def test_whisper_interrupts_only_without_speaker_echo(headphones, expected):
-    gate = Interruption(headphones)
-    c = NS(sensitivity=1, active=True, raw_level=400, detector=True, prob=0., whisper=True)
-    assert any(gate.push(bytes(640), c) for _ in range(20)) is expected
 
 
 @pytest.mark.parametrize("text,lang,voice,culture", [

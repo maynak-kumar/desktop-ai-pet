@@ -10,7 +10,6 @@ import time
 
 from src import voice_fallback as vf
 from src.voice_dsp import RenderReference, Interruption
-from src.local_speech import Preview, final_text
 
 log = logging.getLogger(__name__)
 _slots = threading.BoundedSemaphore(3)
@@ -239,8 +238,6 @@ class Reply:
         try:
             if self.stopped():
                 return
-            if pcm and self.worker.upload_rate() < 300:
-                self.worker.transcript = final_text(pcm, self.stopped)
             if self.stopped():
                 return
             if bundle is None and self.owner._live_screen_enabled and not self.worker._settings.privacy_locked:
@@ -276,7 +273,6 @@ def run(owner, bundle, hint, explain):
     frames = queue.Queue(15)
     lead = deque(maxlen=vf.PRE_ROLL_BLOCKS)
     recording = []
-    preview = Preview(owner)
     quiet = 0
     reply = None
     def capture(data, *_):
@@ -294,13 +290,11 @@ def run(owner, bundle, hint, explain):
                                   else "Low data • speaker interrupt unavailable")
 
     def ask(pcm):
-        nonlocal reply, bundle, hint, preview
+        nonlocal reply, bundle, hint
         gate.reset()
         lead.clear()
         owner.state_changed.emit("thinking")
         reply = owner.hybrid_reply = Reply(owner, echo)
-        reply.worker.transcript_id = preview.finish()
-        preview = Preview(owner)
         threading.Thread(target=reply.generate, args=(pcm,bundle,hint),
                          name="HybridRequest", daemon=True).start()
         bundle, hint = None, ""
@@ -382,8 +376,6 @@ def run(owner, bundle, hint, explain):
                     lead.clear()
                 else:
                     recording.append(block)
-                if cleaner.active:
-                    preview.sample(recording)
                 quiet = 0 if cleaner.active else quiet+20
                 if quiet >= max(400,min(1500,settings.voice_pause_ms)) or len(recording)>=700:
                     pcm = vf.normalize_pcm16(b"".join(recording),max_gain=2.)
@@ -391,6 +383,5 @@ def run(owner, bundle, hint, explain):
                     quiet = 0
                     ask(pcm)
     finally:
-        preview.finish()
         if reply:
             reply.cancel()

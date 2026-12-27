@@ -1,6 +1,6 @@
-# Desktop AI Pet v3.5.2 · Windows x64
+# Desktop AI Pet v3.5.3 · Windows x64
 
-**Windows Setup** ke liye GitHub Releases se `DesktopPetAI-v3.5.2-Setup-x64.exe` download karein. Purana pet Quit karein, phir Setup chalayein. Python included hai. Apni Gemini API key enter karein. Voice ke liye **Ctrl+Shift+V** aur chat ke liye pet par right-click karein. [Release notes](RELEASE-NOTES-v3.5.2.md) aur [GitHub release guide](RELEASE.md) dekhein.
+**Windows Setup** ke liye GitHub Releases se `DesktopPetAI-v3.5.3-Setup-x64.exe` download karein. Purana pet Quit karein, phir Setup chalayein. Python included hai. Apni Gemini API key enter karein. Voice ke liye **Ctrl+Shift+V** aur chat ke liye pet par right-click karein. [Release notes](RELEASE-NOTES-v3.5.3.md) aur [GitHub release guide](RELEASE.md) dekhein.
 
 ## Python source ZIP
 
@@ -16,7 +16,6 @@
 - Hindi ka target “आज का मौसम कैसा है?”, English ka “What is the weather like today?” aur Hinglish ka “Mera internet slow hai.” hai. Aap “Reply in English” jaise sawaal se jawab ki language badal sakte hain. AI ko aapke shabdon ka translation chat mein daalne ki zaroorat nahi hai.
 - **Live** mein Gemini input transcription aate hi chat update hoti hai. Native audio aur transcription ki exact script Gemini par depend karti hai.
 - **Low data** mein recording ke baad Gemini speech-to-text ka text ek hi message mein update hota hai. Phir isi text se jawab banta hai. Ismein aam taur par do Gemini requests hoti hain. Pehli mein audio aur doosri mein text jaata hai. Isse quota aur delay badh sakte hain. Agar aapne screen share ki hai, to approved image jawab wali request ke saath jaati hai.
-- Optional local model pehle se ready ho aur upload estimate 300 kbps se kam ho to lambi speech ke beech local preview bhi aa sakta hai. Final transcript usi message ko update karta hai. Clear local result milne par sirf text se jawab ban sakta hai. Bina installer ke bhi cloud transcription kaam kar sakti hai.
 - Ye speech recognition hai. Accent, background speech, short phrases, names aur Hindi-English mix mein galti ho sakti hai. Zaroori naam aur numbers check karein. 
 
 ## Hybrid full duplex
@@ -25,7 +24,6 @@
 - Listening ke baad sawaal poochhein. AI soch raha ho ya bol raha ho to naya sawaal bolkar interrupt kar sakte hain. Headphones best hain. Open speakers ke liye WebRTC aur Silero zaroori hain. Background speech bhi interruption kar sakti hai.
 - Low data mein local mic chalta rehta hai. Gemini ko pause ke baad sirf selected voice clip ya transcript jaata hai. AI ka pehla sentence milne par speech synthesis shuru ho sakti hai. Edge TTS audio pieces aate hi play hote hain. Windows voice ki quality installed language packs par depend karegi.
 - Manual Low data mein 24 kbps target hai. Auto mode estimated upload ke hisaab se 160 kbps tak 16 kbps MP3 aur matching Windows voice pehle try karta hai. Hindi aur Hinglish ke liye Hindi voice, English ke liye English voice select hoti hai. 300 kbps se kam par baaki connections ke liye 24 kbps, usse upar 32 kbps. Internet zaroori hai.
-- Optional **Install-Local-Speech.bat** normal setup ke baad aur pet quit karke chalayein. Ye additional Python libraries aur Hugging Face se multilingual Whisper Base (lagbhag 145 MB) ya 12 GiB RAM aur 6 physical cores waale PC par Small (lagbhag 485 MB) weights download karta hai. Restart ke baad 300 kbps se kam estimated upload ya manual Low data par local transcription pehle try hoti hai. Text Gemini ko jaata hai. Agar local model busy ho, result doubtful ho ya final processing 2 seconds mein complete na ho to audio Gemini ko jaata hai. Slow CPU ya Hinglish transcription errors par app band karke local-whisper folder rename karein aur restart karein.
 - Interrupt se local playback rukta hai. Server tak pahunch chuka request quota use kar sakta hai aur already executed tool action undo nahi hota. Mic OFF karne ke liye Ctrl+Shift+V dabayein.
 
 ## Default mic settings

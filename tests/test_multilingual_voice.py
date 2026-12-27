@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, Mock
 import pytest
 
-from src import main, speech_text as st, local_speech, voice_fallback as vf
+from src import main, speech_text as st, voice_fallback as vf
 from src import hybrid_voice, audio_quality, gemini_live
 from src.chat_popup import _MessageBubble
 from src.config import AppSettings
@@ -183,26 +183,6 @@ def test_low_data_cancellation_does_not_run_tools_or_speak(monkeypatch):
     client.models.generate_content.assert_not_called()
 
 
-@pytest.mark.parametrize("lang,confidence,text,expected",[
-    ("th",.99,"สวัสดี",""),("en",.5,"Uncertain",""),("hi",.98,"मुझे पानी दो","मुझे पानी दो"),
-    ("en",.99,"A little later","A little later"), ("en",.95,"สวัสดี",""),
-    ("hi",.96,"मेरा internet slow है","mera internet slow hai")])
-def test_local_confidence_guard(lang,confidence,text,expected):
-    model=Mock()
-    model.transcribe.return_value=([NS(text=text,avg_logprob=-.15,no_speech_prob=.02)],
-                                   NS(language=lang,language_probability=confidence))
-    assert local_speech.recognize(model,bytes(640))==expected
-    assert model.transcribe.call_args.kwargs["task"]=="transcribe"
-
-
-def test_low_confidence_phrase_does_not_drop_negation():
-    model=Mock()
-    model.transcribe.return_value=([NS(text=t,avg_logprob=p,no_speech_prob=.01)
-                  for t,p in [("Do",-.1),("not",-1.2),("call",-.2)]],
-                  NS(language="en",language_probability=.95))
-    assert local_speech.recognize(model,bytes(640))==""
-
-
 def test_truncated_asr_never_routes_a_partial_command(monkeypatch):
     m=vf.FallbackVoiceManager(AppSettings(api_key="dummy"))
     client=MagicMock()
@@ -214,45 +194,6 @@ def test_truncated_asr_never_routes_a_partial_command(monkeypatch):
     with pytest.raises(ValueError,match="unclear"):
         m._ask_gemini_flash_audio(vf.pcm16_to_wav_bytes(bytes(32000)),None,"")
     client.models.generate_content.assert_not_called()
-
-
-def test_preview_does_not_overwrite_final_text(monkeypatch):
-    stopped=threading.Event()
-    ready=threading.Event()
-    release=threading.Event()
-    done=threading.Event()
-    owner=NS(_stop_event=stopped,upload_rate=lambda:128,transcript_sink=Mock())
-    preview=local_speech.Preview(owner)
-    def slow(_):
-        ready.set()
-        release.wait(2)
-        return "old text"
-    monkeypatch.setattr(local_speech,"local_text",slow)
-    monkeypatch.setattr(local_speech,"_model",object())
-    monkeypatch.setattr(local_speech,"_jobs",NS(acquire=lambda *_:True,release=done.set))
-    preview.sample([bytes(640)]*100)
-    assert ready.wait(1)
-    assert preview.finish()==preview.turn
-    release.set()
-    assert done.wait(2)
-    owner.transcript_sink.assert_not_called()
-
-
-def test_previews_use_same_bubble_as_final(monkeypatch,pet):
-    seen=threading.Event()
-    def notify(turn,text):
-        pet.fallback.user_transcript.emit(turn,text)
-        seen.set()
-    monkeypatch.setattr(pet.fallback,"transcript_sink",notify)
-    monkeypatch.setattr(local_speech,"_model",object())
-    monkeypatch.setattr(local_speech,"local_text",lambda _: "मुझे कल")
-    preview=local_speech.Preview(pet.fallback)
-    preview.sample([bytes(640)]*100)
-    assert seen.wait(2)
-    main.QApplication.processEvents()
-    assert history(pet)==[("user","मुझे कल")]
-    pet.fallback.user_transcript.emit(preview.finish(),"मुझे कल याद दिलाना।")
-    assert history(pet)==[("user","मुझे कल याद दिलाना।")]
 
 
 def test_low_data_switches_languages_in_one_session(monkeypatch,pet):
@@ -272,25 +213,6 @@ def test_low_data_switches_languages_in_one_session(monkeypatch,pet):
     assert len(history(pet))==3
 
 
-def test_slow_or_busy_recognizer_yields_to_cloud(monkeypatch):
-    gate=threading.Event()
-    active=threading.Event()
-    def slow(_):
-        active.set()
-        gate.wait(3)
-        return "late words"
-    monkeypatch.setattr(local_speech,"_model",object())
-    monkeypatch.setattr(local_speech,"local_text",slow)
-    slots=threading.BoundedSemaphore(1)
-    monkeypatch.setattr(local_speech,"_jobs",slots)
-    try:
-        assert local_speech.final_text(b"data",lambda:False,.01)==""
-        assert active.wait(1)
-        assert local_speech.final_text(b"other",lambda:False,.01)==""
-    finally:
-        gate.set()
-        assert slots.acquire(timeout=2)
-        slots.release()
 
 
 def test_keep_deliberate_repetitions_and_split_words():

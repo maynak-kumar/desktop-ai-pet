@@ -3,7 +3,7 @@ import logging
 import threading
 import numpy as np
 from scipy import signal
-from src.voice_dsp import SpeechDetector, SoftSpeech, WebRtc, RenderReference
+from src.voice_dsp import SpeechDetector, WebRtc, RenderReference
 
 log = logging.getLogger(__name__)
 MODES = ("Auto", "Quiet Room", "Noisy Room", "Headphones", "Low CPU")
@@ -85,9 +85,7 @@ class Cleaner:
         self.raw_level=0.
         self.hang=0
         self.onset=0
-        self.whisper=False
         # Noisy Room asks for more certainty. Low CPU has its own energy check.
-        self.soft=SoftSpeech() if self.mode not in ("Noisy Room","Low CPU") else None
         if self.mode != "Low CPU":
             try:
                 self.detector = SpeechDetector()
@@ -124,7 +122,7 @@ class Cleaner:
             x,self.state=signal.sosfilt(self.sos,x,zi=self.state)
         level=rms(x)
         self.raw_level=level
-        ratio={"Noisy Room":2.8,"Quiet Room":1.45,"Headphones":1.5}.get(self.mode,2.)
+        ratio={"Noisy Room":2.8,"Quiet Room":1.25,"Headphones":1.35,"Auto":1.75}.get(self.mode,1.75)
         threshold=max(65,self.noise*ratio)/self.sensitivity
         self.prob=0.
         if self.detector is not None:
@@ -133,17 +131,22 @@ class Cleaner:
             except Exception as exc:
                 self.detector=None
                 log.warning("Switching to energy detection: %s",exc)
-        speech=self.prob>=(.42 if self.mode=="Noisy Room" else .24)/self.sensitivity
+        vad_threshold=(.42 if self.mode=="Noisy Room" else .18)/self.sensitivity
+        speech=self.prob>=vad_threshold
+        # A low voice can score below Silero's normal threshold. Let sustained
+        # energy above the learned floor confirm it, while short clicks remain
+        # blocked by the onset accumulator below.
+        quiet_energy=level>=max(48.,threshold*.72) and self.prob>=.08
+        low_energy_speech=False
+        if self.detector is not None and self.mode!="Low CPU":
+            low_energy_speech=quiet_energy and not speech
+            speech=speech or low_energy_speech
         if self.detector is None:
             speech=level>threshold
         # Reject isolated impacts while retaining the start in capture pre-roll.
         self.onset = min(3200,self.onset+len(x)) if speech else 0
-        if self.hang==0 and (self.detector is None or self.mode=="Noisy Room"):
+        if self.hang==0 and (self.detector is None or self.mode=="Noisy Room" or low_energy_speech):
             speech = self.onset>=1280
-        self.whisper = self.soft is not None and self.soft(x,level,self.sensitivity) and not speech
-        if self.soft is not None and self.prob >= .60:
-            self.soft.voiced()
-        speech = speech or self.whisper
         if speech:
             self.hang=2240
         else:
