@@ -13,6 +13,7 @@ from PySide6.QtGui import QColor, QGuiApplication, QKeyEvent, QMouseEvent, QPain
 from PySide6.QtWidgets import QWidget
 
 from src.config import play_audio_cue
+from src.privacy import DEFAULT_BLOCK, Denied
 from src.screen_overlay import (
     DRAG_THRESHOLD_PX,
     NeonUnderlineOverlay,
@@ -63,12 +64,14 @@ class DirectUnderlineMonitor(QObject):
     _ACTIVE_POLL_MS = 8   # ~120 FPS smooth tracking while dragging
 
     bundle_ready = Signal(object)  # CaptureBundle
+    refused = Signal(str)
 
     def __init__(self, trigger: str = "Shift + Drag", sound_enabled: bool = True, parent=None):
         super().__init__(parent)
         self._trigger = trigger
         self._sound_enabled = sound_enabled
         self._locked = False
+        self._blocked_apps = DEFAULT_BLOCK
         self._dragging = False
         self._points: List[Tuple[int, int]] = []
         self._overlay = NeonUnderlineOverlay()
@@ -76,7 +79,9 @@ class DirectUnderlineMonitor(QObject):
         self._timer.setInterval(self._IDLE_POLL_MS)
         self._timer.timeout.connect(self._poll)
 
-    def configure(self, trigger: str, sound_enabled: bool = True, locked: bool = False) -> None:
+    def configure(self, trigger: str, sound_enabled: bool = True, locked: bool = False,
+                  blocked_apps: str = DEFAULT_BLOCK) -> None:
+        self._blocked_apps = blocked_apps
         self._trigger = trigger
         self._sound_enabled = sound_enabled
         self._locked = locked
@@ -102,9 +107,11 @@ class DirectUnderlineMonitor(QObject):
         if self._locked:
             return
         try:
-            bundle = capture_direct_screen(pts)
+            bundle = capture_direct_screen(pts, self._blocked_apps)
             play_audio_cue("cue_highlight.wav", self._sound_enabled)
             self.bundle_ready.emit(bundle)
+        except Denied as exc:
+            self.refused.emit(str(exc))
         except Exception:
             logger.exception("Direct underline screen capture failed")
 
@@ -149,10 +156,12 @@ class DirectDrawOverlay(QWidget):
     """On-demand full-screen neon underline canvas triggered by keyboard shortcut or Chat button."""
 
     bundle_ready = Signal(object)  # CaptureBundle
+    refused = Signal(str)
 
     def __init__(self, sound_enabled: bool = True, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._sound_enabled = sound_enabled
+        self._blocked_apps = DEFAULT_BLOCK
         self._logical_pts: List[QPoint] = []
         self._physical_pts: List[Tuple[int, int]] = []
         self._drawing = False
@@ -165,7 +174,8 @@ class DirectDrawOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setCursor(Qt.CursorShape.CrossCursor)
 
-    def launch(self, sound_enabled: bool = True) -> None:
+    def launch(self, sound_enabled: bool = True, blocked_apps: str = DEFAULT_BLOCK) -> None:
+        self._blocked_apps = blocked_apps
         self._sound_enabled = sound_enabled
         self._logical_pts.clear()
         self._physical_pts.clear()
@@ -210,9 +220,11 @@ class DirectDrawOverlay(QWidget):
 
     def _finalize_capture(self, pts: List[Tuple[int, int]]) -> None:
         try:
-            bundle = capture_direct_screen(pts)
+            bundle = capture_direct_screen(pts, self._blocked_apps)
             play_audio_cue("cue_highlight.wav", self._sound_enabled)
             self.bundle_ready.emit(bundle)
+        except Denied as exc:
+            self.refused.emit(str(exc))
         except Exception:
             logger.exception("DirectDrawOverlay screen capture failed")
 

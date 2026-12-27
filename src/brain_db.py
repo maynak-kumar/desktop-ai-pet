@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import os
 import re
 import sqlite3
 import threading
@@ -13,7 +15,10 @@ from typing import Dict, List, Optional
 from src.config import get_settings_path
 from src.memory import SECRET, normalize as normalize_legacy_notes
 
+logger = logging.getLogger(__name__)
+
 DB_FILENAME = "brain.db"
+DAMAGED_FILENAME = "brain.damaged.db"
 VALID_REMINDER_STATUSES = (
     "pending",
     "speaking",
@@ -75,9 +80,29 @@ class BrainDB:
         self.db_path = Path(db_path) if db_path is not None else get_brain_db_path(custom_dir)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._fts_enabled = False
+        self.recovered = False  # True when a damaged file was set aside
+        self._open()
+
+    def _open(self) -> None:
+        try:
+            self._connect()
+        except sqlite3.DatabaseError as exc:
+            # Subclasses mean locked, read-only or misuse. Only the base class
+            # means the file itself is unreadable.
+            if type(exc) is not sqlite3.DatabaseError:
+                raise
+            self._conn.close()  # Windows cannot rename an open file.
+            logger.error("Local database is damaged, starting a new one: %s", exc)
+            os.replace(self.db_path, self.db_path.with_name(DAMAGED_FILENAME))
+            for suffix in ("-wal", "-shm"):
+                Path(str(self.db_path) + suffix).unlink(missing_ok=True)
+            self.recovered = True
+            self._connect()
+
+    def _connect(self) -> None:
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._fts_enabled = False
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -87,6 +112,10 @@ class BrainDB:
             cur.execute("PRAGMA synchronous=NORMAL;")
             cur.execute("PRAGMA foreign_keys=ON;")
             cur.execute("PRAGMA busy_timeout=5000;")
+            cur.execute("PRAGMA secure_delete=ON;")
+            existed = cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
+            ).fetchone()
 
             cur.executescript(
                 """
@@ -173,6 +202,10 @@ class BrainDB:
             except sqlite3.OperationalError:
                 self._fts_enabled = False
 
+            cur.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            if existed:
+                # Every earlier version already imported the old notes at startup.
+                cur.execute("INSERT OR IGNORE INTO meta VALUES ('legacy_notes', 'imported')")
             self._conn.commit()
 
     def close(self) -> None:
@@ -224,6 +257,14 @@ class BrainDB:
             ).fetchall()
         rows.reverse()
         return [ConversationRow(**dict(r)) for r in rows]
+
+    def clear_conversations(self) -> int:
+        """Erase the saved chat, including the copy in the write-ahead log."""
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM conversations")
+            self._conn.commit()
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            return cur.rowcount
 
     def prune_conversations(self, keep_last: int = 500) -> int:
         keep_last = max(10, int(keep_last))
@@ -440,8 +481,18 @@ class BrainDB:
             self._conn.commit()
             return cur.rowcount > 0
 
+    def import_legacy_notes_once(self, raw_notes: str) -> int:
+        """Import old notes a single time, so edited or deleted facts stay that way."""
+        with self._lock:
+            if self._conn.execute("SELECT 1 FROM meta WHERE key = 'legacy_notes'").fetchone():
+                return 0
+            imported = self.migrate_legacy_memory_notes(raw_notes)
+            self._conn.execute("INSERT OR IGNORE INTO meta VALUES ('legacy_notes', 'imported')")
+            self._conn.commit()
+            return imported
+
     def migrate_legacy_memory_notes(self, raw_notes: str) -> int:
-        """Idempotently import legacy settings.memory_notes into user_profile & memories."""
+        """Import legacy settings.memory_notes into user_profile & memories."""
         if not raw_notes or not raw_notes.strip():
             return 0
         try:
@@ -558,6 +609,13 @@ class BrainDB:
             )
             self._conn.commit()
             return cur.rowcount > 0
+
+    def recover_interrupted_reminders(self) -> int:
+        """Requeue reminders left mid-speech when the app closed or crashed."""
+        with self._lock:
+            cur = self._conn.execute("UPDATE reminders SET status = 'pending' WHERE status = 'speaking'")
+            self._conn.commit()
+            return cur.rowcount
 
     def list_reminders(
         self,

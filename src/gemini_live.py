@@ -105,6 +105,8 @@ class GeminiTextClient:
     def clear_history(self) -> None:
         with self._lock:
             self._history.clear()
+        if self._memory is not None:
+            self._memory.clear_conversations()
 
     def recap_draft(self):
         """Build a reviewable local extract from recent text-only turns."""
@@ -203,12 +205,13 @@ class GeminiTextClient:
                 config_kwargs["tools"] = self._tools.build_flash_tools()
 
             collected = []
+            # Outlives a retry: a reminder already set must not be set again.
+            turn_contents = list(contents)
             try:
                 with compat.client_for(api_key) as client:
                     def request(model):
                         if stop.is_set():
                             raise RuntimeError("Cancelled")
-                        turn_contents = list(contents)
                         config = types.GenerateContentConfig(
                             **config_kwargs, thinking_config=compat.fast_thinking(model))
                         for _round in range(4):
@@ -286,6 +289,7 @@ class GeminiLiveManager(QObject):
         self._resumption_handle: Optional[str] = None
         self._resumption_ts: float = 0.0
         self._last_disconnect_ts: float = 0.0
+        self._cleared = False
         self._exhausted_models: Dict[str, float] = {}
 
         self._out_media_queue: Optional[asyncio.Queue] = None
@@ -305,6 +309,11 @@ class GeminiLiveManager(QObject):
         self._suppress_playback_until_turn_end: bool = False
         self._active_out_stream = None
         self.mic_drops = 0
+
+    def clear_history(self) -> None:
+        """Do not resume the server-side copy of a conversation the user cleared."""
+        self._cleared = True
+        self._resumption_handle = None
 
     def update_settings(self, settings: AppSettings) -> None:
         self._exhausted_models.clear()
@@ -429,6 +438,7 @@ class GeminiLiveManager(QObject):
                 return
 
             self._stop_event.clear()
+            self._cleared = False
             self._had_image = initial_bundle is not None
             if self._had_image:
                 self._resumption_handle = None
@@ -617,7 +627,7 @@ class GeminiLiveManager(QObject):
 
             self._out_media_queue = None
             self._live_screen_event = None
-            if self._had_image or self._stop_event.is_set():
+            if self._had_image or self._cleared or self._stop_event.is_set():
                 self._resumption_handle = None
             latest = self._latest
             self._latest = (None, "")
@@ -972,6 +982,7 @@ class GeminiLiveManager(QObject):
                 """Stream fresh live screen frames (~1.5s) while Screen Vision is ON so Gemini sees page changes."""
                 last_fp: Optional[bytes] = None
                 last_sent_ts: float = 0.0
+                hidden = False
                 while not self._stop_event.is_set():
                     if not self._live_screen_enabled:
                         last_fp = None
@@ -991,7 +1002,12 @@ class GeminiLiveManager(QObject):
                         )
                     except Exception as exc:
                         logger.debug("Live screen capture skipped: %s", exc)
-                        captured = None
+                        await asyncio.sleep(1.5)
+                        continue
+                    if (captured is None) != hidden:
+                        hidden = not hidden
+                        if hidden:
+                            self.status_message.emit("Screen Vision paused • a blocked app is visible")
                     if captured is not None and not self._stop_event.is_set() and self._live_screen_enabled:
                         frame_jpeg, fp = captured
                         now_m = time.monotonic()

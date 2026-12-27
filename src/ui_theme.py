@@ -132,7 +132,7 @@ QCheckBox::indicator:checked {
     background-color: #6366F1;
     border-color: #818CF8;
 }
-QListWidget {
+QListWidget, QPlainTextEdit {
     background-color: #14171F;
     color: #E5E7EB;
     border: 1px solid #262B38;

@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QPlainTextEdit,
     QPushButton,
     QSpinBox,
     QSystemTrayIcon,
@@ -34,6 +35,7 @@ from src.chat_popup import ChatPopup
 from src.gemini_live import GeminiTextClient, GeminiLiveManager
 from src.memory_engine import MemoryEngine
 from src.network_monitor import NetworkMonitor
+from src.privacy import DEFAULT_BLOCK, Denied
 from src.proactive_speaker import ProactiveSpeaker
 from src.reminder_engine import ReminderEngine
 from src.tools_registry import ToolExecutor
@@ -241,6 +243,29 @@ class SettingsDialog(QDialog):
         self.rem_status.setObjectName('HintText')
         self.rem_status.setWordWrap(True)
         rem_layout.addWidget(self.rem_status)
+
+        # Tab: Screen Privacy
+        priv_tab = QWidget()
+        priv_layout = QVBoxLayout(priv_tab)
+        priv_layout.setContentsMargins(16, 16, 16, 14)
+        priv_layout.setSpacing(10)
+        tabs.addTab(priv_tab, 'Privacy')
+        self.review_share = QCheckBox('Preview the screen before sending it with a chat message')
+        self.review_share.setChecked(settings.review_before_sharing)
+        self.review_share.setToolTip('Applies to chat messages. Highlight and Screen Vision during voice send the screen without a preview.')
+        priv_layout.addWidget(self.review_share)
+        self.redact = QCheckBox('In the preview, hide lines that look like passwords, card numbers or emails')
+        self.redact.setChecked(settings.auto_redact)
+        priv_layout.addWidget(self.redact)
+        block_hint = QLabel('Blocked apps, one name per line. The screen is never sent while one of these is visible on it. Private browser windows are always blocked.')
+        block_hint.setObjectName('HintText')
+        block_hint.setWordWrap(True)
+        priv_layout.addWidget(block_hint)
+        self.blocked = QPlainTextEdit(settings.blocked_apps)
+        priv_layout.addWidget(self.blocked, 1)
+        reset_block = QPushButton('Restore Default List')
+        reset_block.clicked.connect(lambda: self.blocked.setPlainText(DEFAULT_BLOCK))
+        priv_layout.addWidget(reset_block)
 
         # Tab 5: Shortcuts & Underline Gesture
         sc_tab = QWidget()
@@ -505,6 +530,9 @@ class SettingsDialog(QDialog):
             quick_controls_enabled=self.quick_controls.isChecked(),
             auto_start_windows=self.autostart.isChecked(),
             dnd=self.dnd_check.isChecked(),
+            review_before_sharing=self.review_share.isChecked(),
+            auto_redact=self.redact.isChecked(),
+            blocked_apps=self.blocked.toPlainText(),
             **self.audio.values(),
         )
 
@@ -573,6 +601,7 @@ class DesktopPetApp(QObject):
         self._chat.settings_requested.connect(self.open_settings)
         self._chat.voice_toggle_requested.connect(self.toggle_voice)
         self._chat.clear_history_requested.connect(self.text.clear_history)
+        self._chat.clear_history_requested.connect(self.live.clear_history)
         self._chat.highlight_requested.connect(self.trigger_direct_highlight)
         self._chat.screen_vision_toggled.connect(self._on_screen_vision_toggled)
         self._pet.left_clicked.connect(self.toggle_voice)
@@ -606,6 +635,8 @@ class DesktopPetApp(QObject):
             sound_enabled=bool(getattr(self._settings, 'sound_cues_enabled', True)),
         )
         self.direct_draw.bundle_ready.connect(self._on_direct_highlight)
+        self.underline_monitor.refused.connect(self.voice_status)
+        self.direct_draw.refused.connect(self.voice_status)
 
         self.menu = QMenu()
         for label, callback in [
@@ -647,7 +678,7 @@ class DesktopPetApp(QObject):
         self.underline_monitor.configure(
             trigger=getattr(self._settings, 'underline_drag_trigger', 'Shift + Drag'),
             sound_enabled=bool(getattr(self._settings, 'sound_cues_enabled', True)),
-            locked=self._locked,
+            locked=self._locked, blocked_apps=self._settings.blocked_apps,
         )
         for client in (self.text, self.live, self.fallback):
             client.update_settings(self._settings)
@@ -682,11 +713,16 @@ class DesktopPetApp(QObject):
             self.underline_monitor.configure(
                 trigger=getattr(self._settings, 'underline_drag_trigger', 'Shift + Drag'),
                 sound_enabled=bool(getattr(self._settings, 'sound_cues_enabled', True)),
-                locked=self._locked,
+                locked=self._locked, blocked_apps=self._settings.blocked_apps,
             )
             self.underline_monitor.start()
         self.network.start()
         self.reminder_engine.start()
+        if self.brain_db.recovered:
+            self.brain_db.recovered = False
+            self._chat.append_system_note(
+                'Your local memory and reminders file was damaged, so a new one was started. '
+                'The old file is kept as brain.damaged.db. Please set your reminders again.')
         self.voice_status('Mic OFF — click pet or press shortcut')
         if not self._is_headless_test():
             QTimer.singleShot(100, self._prepare_voice)
@@ -708,7 +744,8 @@ class DesktopPetApp(QObject):
                 self.voice_status('Screen locked — press Privacy Lock shortcut to unlock')
             return
         self._chat.hide()
-        self.direct_draw.launch(sound_enabled=bool(getattr(self._settings, 'sound_cues_enabled', True)))
+        self.direct_draw.launch(sound_enabled=bool(getattr(self._settings, 'sound_cues_enabled', True)),
+                                blocked_apps=self._settings.blocked_apps)
 
     def _on_tool_executed(self, name: str, result: dict) -> None:
         if not isinstance(result, dict):
@@ -819,6 +856,12 @@ class DesktopPetApp(QObject):
         if errors:
             self._pet.show_bubble(errors[0])
 
+    def show_running(self):
+        """The user opened the app again while it was already running."""
+        self._pet.show()
+        self._pet.raise_()
+        self._pet.show_bubble('I am already running')
+
     def toggle_pet(self):
         if self._pet.isVisible():
             self._pet.hide()
@@ -884,8 +927,13 @@ class DesktopPetApp(QObject):
                 return
             if getattr(self._settings, 'review_before_sharing', False):
                 from src.privacy_ui import request_image
-                capture = request_image(self)
+                try:
+                    capture = request_image(self)
+                except Denied as exc:
+                    self._chat.append_system_note(str(exc))
+                    return
                 if capture is None:
+                    self._chat.append_system_note('Screen not shared. Message not sent.')
                     return
             else:
                 from src.screen_overlay import capture_live_frame, CaptureBundle, _next_capture_id
@@ -902,6 +950,8 @@ class DesktopPetApp(QObject):
                         window_title='',
                         captured_at=_time.time(),
                     )
+                else:
+                    self._chat.append_system_note('Screen not shared: a blocked app is visible. Answering without it.')
         self.busy = True
         self._chat.set_busy(True)
         self._chat.begin_assistant_stream()
@@ -1019,7 +1069,7 @@ class DesktopPetApp(QObject):
         self.underline_monitor.configure(
             trigger=getattr(self._settings, 'underline_drag_trigger', 'Shift + Drag'),
             sound_enabled=bool(getattr(self._settings, 'sound_cues_enabled', True)),
-            locked=self._locked,
+            locked=self._locked, blocked_apps=self._settings.blocked_apps,
         )
         self.tool_executor.update_settings(self._settings)
         save_settings(self._settings)
@@ -1061,9 +1111,18 @@ def main():
     app.setApplicationName(__app_name__)
     app.setApplicationVersion(__version__)
     app.setQuitOnLastWindowClosed(False)
-    owner = DesktopPetApp(app)
-    owner.start()
-    return app.exec()
+    from src.single_instance import SingleInstance
+    instance = SingleInstance()
+    if not instance.acquire():
+        instance.notify()
+        return 0
+    try:
+        owner = DesktopPetApp(app)
+        instance.listen(owner.show_running)
+        owner.start()
+        return app.exec()
+    finally:
+        instance.release()
 
 
 if __name__ == '__main__':

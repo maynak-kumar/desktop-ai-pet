@@ -7,13 +7,17 @@ from src.capabilities import instructions
 from src.companion import personality
 from src.privacy import MODES, DEFAULT_BLOCK
 import json
+import logging
 import os
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Optional
 
+logger = logging.getLogger(__name__)
+
 APP_DIR_NAME = "DesktopPetAI"
+BACKUP_NAME = "settings.bak"
 VOICE_CONTROLS_VERSION = 4
 
 DEFAULT_LIVE_MODELS = [
@@ -202,6 +206,15 @@ def load_settings(custom_dir: Optional[Path] = None) -> AppSettings:
     path = get_settings_path(custom_dir)
     if not path.exists():
         return AppSettings()
+    settings = _read_settings(path)
+    if settings is None:
+        logger.error("settings.json is damaged, using the backup copy")
+        settings = _read_settings(path.with_name(BACKUP_NAME))
+    return settings or AppSettings()
+
+
+def _read_settings(path: Path) -> Optional[AppSettings]:
+    """Read one settings file. Returns None if it is missing or damaged."""
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         valid_fields = set(AppSettings.__dataclass_fields__.keys())
@@ -247,19 +260,32 @@ def load_settings(custom_dir: Optional[Path] = None) -> AppSettings:
 
         return AppSettings(**filtered)
     except Exception:
-        return AppSettings()
+        return None
 
 
 def save_settings(settings: AppSettings, custom_dir: Optional[Path] = None) -> Path:
-    """Persist AppSettings atomically to disk."""
+    """Persist AppSettings atomically to disk, plus an identical backup copy.
+
+    The backup is written second, so a crash can damage only one of the two.
+    Keeping it identical means a key removed in Settings does not linger there.
+    """
     path = get_settings_path(custom_dir)
-    tmp_path = path.with_suffix(".tmp")
-    tmp_path.write_text(
-        json.dumps(asdict(settings), indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    tmp_path.replace(path)
+    text = json.dumps(asdict(settings), indent=2, ensure_ascii=False)
+    _write_atomic(path, text)
+    try:
+        _write_atomic(path.with_name(BACKUP_NAME), text)
+    except OSError as exc:
+        logger.warning("Settings backup not written: %s", exc)
     return path
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    tmp_path = path.with_suffix(".tmp")
+    with tmp_path.open("w", encoding="utf-8") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    tmp_path.replace(path)
 
 
 def play_audio_cue(cue_filename: str, enabled: bool = True) -> None:

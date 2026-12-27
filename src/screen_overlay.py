@@ -247,9 +247,31 @@ def _active_window_title() -> str:
         return ""
 
 
-def capture_direct_screen(points: Optional[List[Tuple[int, int]]] = None) -> CaptureBundle:
-    """Capture active monitor directly (no review popup) with cursor ring or Shift+Drag neon underline + 2x crop."""
+def blocked_on_monitor(mon: dict, blocked_apps: str) -> bool:
+    """Check every visible window on the monitor that is about to be shared, not only the front one."""
+    if _is_blocked_window_title(_active_window_title(), blocked_apps):
+        return True
+    if sys.platform != "win32":
+        return False
+    from src import privacy
+    rect = (mon["left"], mon["top"], mon["left"] + mon["width"], mon["top"] + mon["height"])
+    for attempt in range(2):
+        try:
+            return privacy.blocked_visible(privacy.windows(), rect, blocked_apps)
+        except Exception as exc:  # A window can close while it is being listed.
+            logger.debug("Window check failed: %s", exc)
+    return True  # Unverified screens are not shared.
+
+
+def capture_direct_screen(
+    points: Optional[List[Tuple[int, int]]] = None, blocked_apps: str = "",
+) -> CaptureBundle:
+    """Capture active monitor directly (no review popup) with cursor ring or Shift+Drag neon underline + 2x crop.
+
+    Raises privacy.Denied if a blocked app is visible on that monitor.
+    """
     import mss
+    from src.privacy import Denied
 
     with mss.mss() as sct:
         monitors = sct.monitors[1:] or [sct.monitors[0]]
@@ -265,7 +287,12 @@ def capture_direct_screen(points: Optional[List[Tuple[int, int]]] = None) -> Cap
                 mon = m
                 break
 
+        # Check before and after: a window can open while the screen is captured.
+        if blocked_on_monitor(mon, blocked_apps):
+            raise Denied("Not shared. A blocked app is visible on this screen.")
         raw = sct.grab(mon)
+        if blocked_on_monitor(mon, blocked_apps):
+            raise Denied("Not shared. A blocked app is visible on this screen.")
         img = Image.frombytes("RGB", raw.size, raw.rgb)
 
     cid = _next_capture_id()
@@ -324,11 +351,9 @@ def capture_live_frame(
 ) -> Optional[Tuple[bytes, bytes]]:
     """Capture a lightweight live JPEG frame + 16x16 grayscale fingerprint for continuous Gemini Live vision.
 
-    Returns None if the foreground window matches private/blocked rules or capture fails.
+    Returns None if any visible window on that monitor matches private/blocked rules.
     """
     title = _active_window_title()
-    if _is_blocked_window_title(title, blocked_apps):
-        return None
     import mss
 
     with mss.mss() as sct:
@@ -339,7 +364,11 @@ def capture_live_frame(
             if m["left"] <= ref_x < m["left"] + m["width"] and m["top"] <= ref_y < m["top"] + m["height"]:
                 mon = m
                 break
+        if blocked_on_monitor(mon, blocked_apps):
+            return None
         raw = sct.grab(mon)
+        if blocked_on_monitor(mon, blocked_apps):
+            return None
         img = Image.frombytes("RGB", raw.size, raw.rgb)
 
     fingerprint = img.convert("L").resize((16, 16), Image.Resampling.BILINEAR).tobytes()
