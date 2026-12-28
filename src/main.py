@@ -518,6 +518,7 @@ class Bridge(QObject):
     done = Signal(str)
     error = Signal(str)
     action_fx = Signal(str)
+    notice = Signal(str)
 
 
 class DesktopPetApp(QObject):
@@ -563,6 +564,9 @@ class DesktopPetApp(QObject):
         self.bridge.done.connect(self.finished)
         self.bridge.error.connect(self.error)
         self.bridge.action_fx.connect(lambda fx: self._pet.play_action_fx(fx, 2600))
+        self.bridge.notice.connect(self.voice_status)
+        from src import quick_controls
+        quick_controls.on_delayed_failure = self.bridge.notice.emit
         self.tool_executor.on_executed = self._on_tool_executed
         self._chat.send_text_requested.connect(self.send)
         self._chat.settings_requested.connect(self.open_settings)

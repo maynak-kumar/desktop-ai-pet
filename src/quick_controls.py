@@ -248,6 +248,10 @@ def control_brightness(action: str = "get", level: Optional[int] = None, step: i
 # 3 & 4. Wi-Fi & Bluetooth ON/OFF via Windows WinRT Radio API (no Admin)
 # ---------------------------------------------------------------------------
 
+# Called with a message when a radio that was due to go off did not. Set by the app.
+on_delayed_failure: Optional[Callable[[str], None]] = None
+
+
 def _winrt_radio_script(kind: str, desired: str) -> str:
     # kind: 'WiFi' or 'Bluetooth'; desired: 'On', 'Off', or 'Status'
     return (
@@ -270,8 +274,9 @@ def _winrt_radio_script(kind: str, desired: str) -> str:
             "Write-Output $radio.State.ToString();"
             if desired == "Status"
             else (
-                f"Await ($radio.SetStateAsync([Windows.Devices.Radios.RadioState]::{desired})) "
-                "([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null;"
+                f"$access = Await ($radio.SetStateAsync([Windows.Devices.Radios.RadioState]::{desired})) "
+                "([Windows.Devices.Radios.RadioAccessStatus]);"
+                "if ($access.ToString() -ne 'Allowed') { Write-Output 'DENIED'; exit 3 };"
                 "Write-Output $radio.State.ToString();"
             )
         )
@@ -285,26 +290,35 @@ def _control_radio(kind: str, state: str, delay_off_seconds: float = 0.0) -> Dic
     if sys.platform != "win32":
         return {"ok": False, "error": f"{kind} control is supported on Windows."}
 
-    desired = {"on": "On", "off": "Off", "status": "Status"}[st]
-    script = _winrt_radio_script(kind, desired)
-
     if st == "off" and delay_off_seconds > 0:
+        # The result is spoken before the radio goes off, so first check that it can.
+        before = _run_radio(kind, "status")
+        if not before["ok"] or before["state"] != "on":
+            return before
+
         def _delayed_off():
-            try:
-                _run_powershell(script, timeout=12.0)
-            except Exception as exc:
-                logger.warning("Delayed %s OFF failed: %s", kind, exc)
+            result = _run_radio(kind, "off")
+            if not result["ok"] and callable(on_delayed_failure):
+                on_delayed_failure(f"Could not turn {kind} off. {result['error']}")
 
-        threading.Timer(delay_off_seconds, _delayed_off).start()
-        return {"ok": True, "radio": kind.lower(), "state": "off", "scheduled_delay_seconds": delay_off_seconds}
+        timer = threading.Timer(delay_off_seconds, _delayed_off)
+        timer.start()
+        return {"ok": True, "radio": kind.lower(), "state": "turning_off", "scheduled_delay_seconds": delay_off_seconds}
 
+    return _run_radio(kind, st)
+
+
+def _run_radio(kind: str, state: str) -> Dict[str, Any]:
+    """Read or change the radio now and report what Windows answered."""
     try:
-        code, out, err = _run_powershell(script, timeout=12.0)
+        code, out, err = _run_powershell(_winrt_radio_script(kind, state.capitalize()), timeout=12.0)
         if code == 2 or "NOT_FOUND" in out:
             return {"ok": False, "error": f"No {kind} adapter found on this PC."}
+        if code == 3 or "DENIED" in out:
+            return {"ok": False, "error": f"Windows did not allow changing {kind}."}
         if code != 0:
             return {"ok": False, "error": err or f"Failed to change {kind} state."}
-        return {"ok": True, "radio": kind.lower(), "state": out.strip().lower() or st}
+        return {"ok": True, "radio": kind.lower(), "state": out.strip().lower() or state}
     except Exception as exc:
         logger.warning("%s radio control failed: %s", kind, exc)
         return {"ok": False, "error": f"{kind} control failed: {exc}"}
