@@ -42,6 +42,7 @@ QUOTA_COOLDOWN_SECONDS = 600  # Remember exhausted Live model for 10 min before 
 SPEAKER_ECHO_TAIL_SECONDS = 0.15  # Short echo-tail guard after speaker finishes
 HEADPHONE_ECHO_TAIL_SECONDS = 0.08
 INITIAL_CUE_MUTE_SECONDS = 0.0    # Manual activation has no chime to clip the first syllable.
+STABLE_SESSION_SECONDS = 20  # A connection that lasted this long earns a fresh retry
 
 
 def is_quota_or_capacity_error(err_text: str) -> bool:
@@ -257,6 +258,18 @@ class GeminiTextClient:
                 on_error("Image request cancelled." if stop.is_set() else compat.explain(exc))
 
         threading.Thread(target=_worker, name="GeminiFlashStream", daemon=True).start()
+
+
+class SessionRenewal(Exception):
+    """Google is about to close this connection. Open a new one and carry on."""
+
+
+def _seconds_left(value) -> float:
+    """Read GoAway.time_left, which arrives as text such as "50s"."""
+    try:
+        return max(0.0, float(str(value).strip().rstrip("s")))
+    except ValueError:
+        return 0.0
 
 
 class GeminiLiveManager(QObject):
@@ -572,6 +585,7 @@ class GeminiLiveManager(QObject):
                 while not self._stop_event.is_set():
                     self._pending_initial_bundle, self._pending_initial_prompt = self._latest
                     had_handle = bool(self._resumption_handle)
+                    connected_at = time.monotonic()
                     try:
                         self._loop.run_until_complete(self._live_session_main(model_name))
                         return
@@ -582,6 +596,11 @@ class GeminiLiveManager(QObject):
                         self._drain_playback()
                         if self._stop_event.is_set():
                             return
+                        if time.monotonic() - connected_at > STABLE_SESSION_SECONDS:
+                            # It worked for a while, so this is a new problem, not a repeat.
+                            retried = False
+                            if isinstance(exc, SessionRenewal):
+                                continue
                         detail = str(exc).replace("_", "").lower()
                         if ("audiostreamend" in detail and model_name not in self._server_only
                                 and self._settings.hybrid_vad):
@@ -690,6 +709,8 @@ class GeminiLiveManager(QObject):
         media_idle_event = asyncio.Event()
         media_idle_event.set()
         reply_done = asyncio.Event()
+        expiring = asyncio.Event()
+        renew_by = [0.0]
         loop = asyncio.get_running_loop()
         session_started_ts = time.monotonic()
         last_activity_ts = [session_started_ts]
@@ -1053,6 +1074,11 @@ class GeminiLiveManager(QObject):
                             self._resumption_handle = resumption.new_handle
                             self._resumption_ts = time.time()
 
+                        go_away = getattr(response, "go_away", None)
+                        if go_away is not None and not expiring.is_set():
+                            renew_by[0] = time.monotonic() + _seconds_left(getattr(go_away, "time_left", 0)) - 2
+                            expiring.set()
+
                         tc = getattr(response, "tool_call", None)
                         if tc is not None and self._tools is not None:
                             await self._handle_tool_call(session, tc)
@@ -1132,6 +1158,15 @@ class GeminiLiveManager(QObject):
                             self.turn_finished.emit()
                             reply_done.set()
 
+            async def _renewal_guard():
+                """Swap an expiring connection in a pause, not in the middle of a sentence."""
+                await expiring.wait()
+                while time.monotonic() < renew_by[0]:
+                    if not (self._live_user_buf or self._live_model_buf or self.is_mic_muted_for_echo()):
+                        break
+                    await asyncio.sleep(.1)
+                raise SessionRenewal("Gemini session unavailable: connection limit reached")
+
             async def _after_playback():
                 # Server completion can precede local playback by several seconds.
                 # Don't invite the user to speak while the mic is still guarded.
@@ -1167,6 +1202,7 @@ class GeminiLiveManager(QObject):
                         asyncio.create_task(_live_screen_loop()),
                         asyncio.create_task(_receive_loop()),
                         asyncio.create_task(_idle_quota_guard()),
+                        asyncio.create_task(_renewal_guard()),
                     ]
                     tasks.append(asyncio.create_task(_after_playback()))
                     try:

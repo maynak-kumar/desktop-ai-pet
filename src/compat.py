@@ -218,6 +218,8 @@ def live_config(settings, handle=None, system_instruction=None, tools=None, mode
         "speech_config": {"voice_config": {"prebuilt_voice_config": {"voice_name": settings.voice_name}}},
         "input_audio_transcription": {}, "output_audio_transcription": {},
         "session_resumption": {"handle": handle} if handle else {},
+        # Without this Google ends a session after 15 minutes, or 2 with the screen on.
+        "context_window_compression": {"sliding_window": {}},
         "realtime_input_config": {
             "automatic_activity_detection": {
                 "disabled": False,
