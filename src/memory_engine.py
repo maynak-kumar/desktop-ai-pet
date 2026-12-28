@@ -25,8 +25,37 @@ _HIGH_SIGNAL_RE = re.compile(
 )
 
 _NAME_PATTERNS = (
-    re.compile(r"(?i)\b(?:mera naam|my name is|call me)\s+([A-Za-z\u0900-\u097F][A-Za-z\u0900-\u097F' -]{1,28}?)(?:\s+(?:hai|h|he|from|and|aur)\b|[.,!?]|$)"),
+    re.compile(r"(?i)\b(mera naam|my name is|call me)\s+([A-Za-z\u0900-\u097F][A-Za-z\u0900-\u097F' -]{1,28}?)(?:\s+(?:hai|h|he|from|and|aur)\b|[.,!?]|$)"),
 )
+_NOT_IN_A_NAME = frozenset(
+    "not no nahi nahin nhi mat kya what who bhool bhul yaad bata batao pata".split()
+)
+# "Call me later" is a request for a call, not an introduction.
+_NOT_A_CALL_NAME = frozenset(
+    "a an the at in on by from to for with about if when whenever once after before until till unless as "
+    "later back again now soon asap today tomorrow tonight morning evening afternoon night noon "
+    "monday tuesday wednesday thursday friday saturday sunday next this that then please maybe "
+    "anytime sometime whatever anything something names your my his her their just only because "
+    "abhi baad kal parso aaj jab jaldi phir".split()
+)
+_NEGATED_RE = re.compile(r"(?i)\b(?:don'?t|don\u2019t|do not|never|not|stop|didn'?t|did not)\s+$")
+
+
+def _introduced_name(match: re.Match) -> str:
+    """The name in "call me Aman", or an empty string if it is not an introduction."""
+    words = match.group(2).split()
+    if match.group(1).lower() == "call me":
+        if _NEGATED_RE.search(match.string[: match.start()]):
+            return ""
+        for index, word in enumerate(words):
+            if word.lower() in _NOT_A_CALL_NAME:
+                words = words[:index]
+                break
+    if any(word.lower() in _NOT_IN_A_NAME for word in words):
+        return ""
+    return " ".join(words).strip(" .,-")
+
+
 _CITY_PATTERNS = (
     re.compile(r"(?i)\b(?:i live in|i am from|main)\s+([A-Za-z\u0900-\u097F][A-Za-z\u0900-\u097F' -]{1,28}?)(?:\s+(?:se hu|se hoon|se hun|me rehta|mein rehta|me rehti|mein rehti)\b|[.,!?]|$)"),
 )
@@ -50,13 +79,11 @@ def extract_deterministic_facts(user_text: str) -> Dict[str, str]:
     facts: Dict[str, str] = {}
     if not user_text or legacy_memory.SECRET.search(user_text):
         return facts
-    for pat in _NAME_PATTERNS:
-        m = pat.search(user_text)
-        if m:
-            name = " ".join(m.group(1).split()).strip(" .,-")
-            if 2 <= len(name) <= 30 and not any(ch.isdigit() for ch in name):
-                facts["name"] = name
-                break
+    for match in (m for pat in _NAME_PATTERNS for m in pat.finditer(user_text)):
+        name = _introduced_name(match)
+        if 2 <= len(name) <= 30 and not any(ch.isdigit() for ch in name):
+            facts["name"] = name
+            break
     for pat in _CITY_PATTERNS:
         m = pat.search(user_text)
         if m:
