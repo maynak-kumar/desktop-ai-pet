@@ -85,6 +85,13 @@ class _ChatTurn:
     ts: float
 
 
+def _received_parts(chunk) -> list:
+    """The reply exactly as received. Gemini 3 rejects a tool result without its thought signature."""
+    candidates = getattr(chunk, "candidates", None) or []
+    content = getattr(candidates[0], "content", None) if candidates else None
+    return list(getattr(content, "parts", None) or [])
+
+
 class GeminiTextClient:
     """Fast streaming text + screenshot Q&A client with 10-min memory."""
 
@@ -215,7 +222,7 @@ class GeminiTextClient:
                         config = types.GenerateContentConfig(
                             **config_kwargs, thinking_config=compat.fast_thinking(model))
                         for _round in range(4):
-                            pending_calls = []
+                            pending_calls, model_parts = [], []
                             for chunk in client.models.generate_content_stream(
                                 model=model, contents=turn_contents, config=config
                             ):
@@ -224,22 +231,23 @@ class GeminiTextClient:
                                 fcs = getattr(chunk, "function_calls", None)
                                 if fcs:
                                     pending_calls.extend(fcs)
+                                model_parts.extend(_received_parts(chunk))
                                 if chunk.text:
                                     collected.append(chunk.text)
                                     on_chunk(chunk.text)
                             if not pending_calls or self._tools is None:
                                 break
-                            model_parts = [
-                                types.Part.from_function_call(name=fc.name, args=dict(fc.args or {}))
-                                for fc in pending_calls
-                            ]
+                            if not any(part.function_call for part in model_parts):
+                                model_parts = [
+                                    types.Part.from_function_call(name=fc.name, args=dict(fc.args or {}))
+                                    for fc in pending_calls
+                                ]
                             turn_contents.append(types.Content(role="model", parts=model_parts))
                             resp_parts = []
                             for fc in pending_calls:
                                 result = self._tools.execute(fc.name, dict(fc.args or {}))
-                                resp_parts.append(
-                                    types.Part.from_function_response(name=fc.name, response=result)
-                                )
+                                resp_parts.append(types.Part(function_response=types.FunctionResponse(
+                                    id=getattr(fc, "id", None), name=fc.name, response=result)))
                             turn_contents.append(types.Content(role="user", parts=resp_parts))
                         return "".join(collected).strip()
 
