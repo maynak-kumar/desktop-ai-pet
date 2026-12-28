@@ -997,6 +997,8 @@ def main():
     if not instance.acquire():
         instance.notify()
         return 0
+    from src import app_log
+    app_log.start()
     try:
         owner = DesktopPetApp(app)
         instance.listen(owner.show_running)
